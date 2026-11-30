@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -65,6 +66,10 @@ type Config struct {
 	Configuracion string
 	MaxRetries    int
 	Timeout       time.Duration
+	// PDFWait is the total time budget for PDF download retries; 0 means a
+	// single attempt. PDFs appear in S3 seconds after the 200, so the budget is
+	// independent from MaxRetries (which governs the non-idempotent POST).
+	PDFWait time.Duration
 }
 
 // Client sends XML documents and downloads PDFs.
@@ -127,14 +132,20 @@ func (e *BusinessError) Message() string {
 	return ""
 }
 
-// RetryableError means the request did not reach the issuer.
+// RetryableError means the request did not reach the issuer, or (for PDFs) the
+// object is not there yet.
 type RetryableError struct {
 	StatusCode int
 	RetryAfter time.Duration
 	Cause      error
+	// Detail is a human diagnosis from the server body, e.g. "S3 NoSuchKey".
+	Detail string
 }
 
 func (e *RetryableError) Error() string {
+	if e.Detail != "" {
+		return "reintentable: " + e.Detail
+	}
 	if e.StatusCode != 0 {
 		return fmt.Sprintf("reintentable: HTTP %d", e.StatusCode)
 	}
@@ -264,30 +275,47 @@ func (c *Client) emitOnce(ctx context.Context, xmlBody []byte, token string) (*E
 	}
 }
 
-// DownloadPDF fetches the presigned urlPdf. GET is idempotent, so transport
-// failures are retried up to max_retries.
+// maxPDFAttempts caps the PDF retry loop so a long budget cannot turn into an
+// unbounded number of S3 requests.
+const maxPDFAttempts = 12
+
+// DownloadPDF fetches the presigned urlPdf. GET is idempotent, so a transient
+// 404 (the issuer generates the PDF asynchronously) is retried inside PDFWait.
+// A 403 (policy, bad signature, expired link) is terminal and never retried.
 func (c *Client) DownloadPDF(ctx context.Context, rawURL string) ([]byte, error) {
-	var last error
-	for attempt := 0; attempt <= c.cfg.MaxRetries; attempt++ {
-		if attempt > 0 {
-			if err := c.sleep(ctx, backoff(attempt-1)); err != nil {
-				return nil, err
-			}
-		}
+	deadline := time.Now().Add(c.cfg.PDFWait)
+	for attempt := 0; ; attempt++ {
 		data, err := c.getPDF(ctx, rawURL)
 		if err == nil {
 			return data, nil
 		}
-		last = err
 		var re *RetryableError
 		if !errors.As(err, &re) {
 			return nil, err
 		}
+		if c.cfg.PDFWait <= 0 || attempt+1 >= maxPDFAttempts {
+			return nil, err
+		}
+		wait := backoff(attempt)
+		if re.RetryAfter > 0 && re.RetryAfter <= maxBackoff {
+			wait = re.RetryAfter
+		}
+		if !time.Now().Add(wait).Before(deadline) {
+			return nil, fmt.Errorf("PDF no disponible tras %s: %w", c.cfg.PDFWait, err)
+		}
+		if serr := c.sleep(ctx, wait); serr != nil {
+			return nil, serr
+		}
 	}
-	return nil, last
 }
 
 func (c *Client) getPDF(ctx context.Context, rawURL string) ([]byte, error) {
+	// A link past its Expires never works: do not even spend a request.
+	if expiry, expired := URLExpiry(rawURL, time.Now()); expired {
+		return nil, &BusinessError{
+			ReasonMessage: fmt.Sprintf("firma caducada (expiró %s): descargue el PDF desde el portal", expiry.Format("15:04:05")),
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, &BusinessError{ReasonMessage: "urlPdf inválida: " + err.Error()}
@@ -304,15 +332,65 @@ func (c *Client) getPDF(ctx context.Context, rawURL string) ([]byte, error) {
 			return nil, &RetryableError{Cause: err}
 		}
 		if len(data) == 0 {
-			return nil, &BusinessError{StatusCode: res.StatusCode, ReasonMessage: "PDF vacío"}
+			// A zero-byte 200 is a glitch, not evidence: retry while budget lasts.
+			return nil, &RetryableError{Detail: "respuesta 200 sin contenido", Cause: errors.New("PDF vacío")}
 		}
 		return data, nil
 	}
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 8<<10))
-	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
-		return nil, &RetryableError{StatusCode: res.StatusCode, RetryAfter: parseRetryAfter(res.Header), Cause: fmt.Errorf("HTTP %d", res.StatusCode)}
+	return nil, pdfError(res.StatusCode, raw)
+}
+
+// pdfError classifies an S3/Gateway failure. 404 (NoSuchKey) means the issuer
+// has not published the object yet, so it is retryable; 403 means the link is
+// not usable (policy, signature, expiry) and retrying would only waste time.
+func pdfError(status int, raw []byte) error {
+	var s3 struct {
+		Code    string `xml:"Code"`
+		Message string `xml:"Message"`
 	}
-	return nil, &BusinessError{StatusCode: res.StatusCode, ReasonMessage: "descarga de PDF falló", Body: raw}
+	detail := ""
+	if err := xml.Unmarshal(raw, &s3); err == nil && s3.Code != "" {
+		detail = "S3 " + s3.Code
+		if s3.Message != "" {
+			detail += ": " + s3.Message
+		}
+	}
+	if detail == "" {
+		detail = fmt.Sprintf("HTTP %d", status)
+		if body := snippet(raw); body != "(cuerpo vacío)" {
+			detail += " " + body
+		}
+	}
+	switch {
+	case status == http.StatusForbidden:
+		if strings.Contains(strings.ToLower(detail), "expired") {
+			detail += " (firma caducada: descargue el PDF desde el portal)"
+		}
+		return &BusinessError{StatusCode: status, ReasonMessage: detail, Body: raw}
+	case status == http.StatusNotFound, status == http.StatusTooManyRequests, status >= 500:
+		return &RetryableError{StatusCode: status, Detail: detail, Cause: fmt.Errorf("HTTP %d", status)}
+	default:
+		return &BusinessError{StatusCode: status, ReasonMessage: detail, Body: raw}
+	}
+}
+
+// URLExpiry reads the S3 presigned "Expires" query parameter.
+func URLExpiry(rawURL string, now time.Time) (time.Time, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return time.Time{}, false
+	}
+	v := u.Query().Get("Expires")
+	if v == "" {
+		return time.Time{}, false
+	}
+	secs, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	expiry := time.Unix(secs, 0)
+	return expiry, !now.Before(expiry)
 }
 
 func (c *Client) endpoint() (string, error) {

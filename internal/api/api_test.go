@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -249,7 +250,9 @@ func TestDownloadPDF(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	data, err := newTestClient(srv.URL, &fakeTokens{}, 2, nil).DownloadPDF(context.Background(), srv.URL+"/pdf.pdf")
+	c := newTestClient(srv.URL, &fakeTokens{}, 0, nil)
+	c.cfg.PDFWait = time.Second // el PDF tiene su propio presupuesto, no max_retries
+	data, err := c.DownloadPDF(context.Background(), srv.URL+"/pdf.pdf")
 	if err != nil {
 		t.Fatalf("DownloadPDF: %v", err)
 	}
@@ -257,24 +260,23 @@ func TestDownloadPDF(t *testing.T) {
 		t.Fatalf("contenido = %q", data)
 	}
 	if got := calls.Load(); got != 2 {
-		t.Fatalf("peticiones = %d, se esperaba 2", got)
+		t.Fatalf("peticiones = %d, se esperaba 2 (5xx es reintentable)", got)
 	}
 }
 
-func TestDownloadPDFNotFoundIsNotRetried(t *testing.T) {
-	var calls atomic.Int32
+func TestDownloadPDFStopsWhenContextCancelled(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		http.NotFound(w, r)
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(s3NotFound))
 	}))
 	defer srv.Close()
 
-	_, err := newTestClient(srv.URL, &fakeTokens{}, 3, nil).DownloadPDF(context.Background(), srv.URL+"/missing.pdf")
-	if err == nil || !strings.Contains(err.Error(), "PDF") {
-		t.Fatalf("se esperaba error de descarga, se obtuvo %v", err)
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("peticiones = %d, se esperaba 1 (404 no es reintentable)", got)
+	ctx, cancel := context.WithCancel(context.Background())
+	c := pdfClient(srv.URL, 30*time.Second)
+	c.sleep = func(context.Context, time.Duration) error { cancel(); return ctx.Err() }
+
+	if _, err := c.DownloadPDF(ctx, srv.URL+"/doc.pdf"); err == nil {
+		t.Fatal("se esperaba que la cancelación cortara la espera")
 	}
 }
 
@@ -318,5 +320,133 @@ func TestBusinessErrorMessageFromMessagesArray(t *testing.T) {
 	be := businessError(400, []byte(`{"messages":[{"code":"FAB01","message":"El NIT no está autorizado"}]}`))
 	if !strings.Contains(be.Error(), "El NIT no está autorizado") {
 		t.Fatalf("Error() = %s", be.Error())
+	}
+}
+
+const s3NotFound = `<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>`
+
+func pdfClient(srvURL string, budget time.Duration) *Client {
+	c := New(Config{BaseURL: srvURL + "/emit", MaxRetries: 0, Timeout: 2 * time.Second, PDFWait: budget}, &fakeTokens{})
+	c.sleep = func(context.Context, time.Duration) error { return nil }
+	return c
+}
+
+func TestDownloadPDFRetries404UntilPublished(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) < 3 {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(s3NotFound))
+			return
+		}
+		_, _ = w.Write([]byte("%PDF-1.3 listo"))
+	}))
+	defer srv.Close()
+
+	data, err := pdfClient(srv.URL, 5*time.Second).DownloadPDF(context.Background(), srv.URL+"/doc.pdf")
+	if err != nil {
+		t.Fatalf("DownloadPDF: %v", err)
+	}
+	if string(data) != "%PDF-1.3 listo" {
+		t.Fatalf("contenido = %q", data)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("peticiones = %d, se esperaban 3 (404 es transitorio)", got)
+	}
+}
+
+func TestDownloadPDFZeroBudgetIsOneAttempt(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(s3NotFound))
+	}))
+	defer srv.Close()
+
+	_, err := pdfClient(srv.URL, 0).DownloadPDF(context.Background(), srv.URL+"/doc.pdf")
+	if err == nil {
+		t.Fatal("se esperaba error")
+	}
+	if !strings.Contains(err.Error(), "NoSuchKey") {
+		t.Fatalf("el mensaje debe nombrar el código S3: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("peticiones = %d, con presupuesto 0 se esperaba 1", got)
+	}
+}
+
+func TestDownloadPDFGivesUpAfterBudget(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(s3NotFound))
+	}))
+	defer srv.Close()
+
+	_, err := pdfClient(srv.URL, 5*time.Second).DownloadPDF(context.Background(), srv.URL+"/doc.pdf")
+	if err == nil {
+		t.Fatal("se esperaba error")
+	}
+	if !strings.Contains(err.Error(), "no disponible tras") {
+		t.Fatalf("mensaje = %v", err)
+	}
+	if got := calls.Load(); got < 2 || got > maxPDFAttempts {
+		t.Fatalf("peticiones = %d, fuera de rango (2..%d)", got, maxPDFAttempts)
+	}
+}
+
+func TestDownloadPDF403IsTerminal(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>`))
+	}))
+	defer srv.Close()
+
+	_, err := pdfClient(srv.URL, 30*time.Second).DownloadPDF(context.Background(), srv.URL+"/doc.pdf")
+	if err == nil {
+		t.Fatal("se esperaba error")
+	}
+	if !strings.Contains(err.Error(), "AccessDenied") || !strings.Contains(err.Error(), "caducada") {
+		t.Fatalf("mensaje = %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("peticiones = %d, un 403 no se reintenta", got)
+	}
+}
+
+func TestDownloadPDFExpiredURLIsNotRequested(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte("%PDF"))
+	}))
+	defer srv.Close()
+
+	past := time.Now().Add(-time.Hour).Unix()
+	url := fmt.Sprintf("%s/doc.pdf?Expires=%d&Signature=x", srv.URL, past)
+	_, err := pdfClient(srv.URL, 5*time.Second).DownloadPDF(context.Background(), url)
+	if err == nil || !strings.Contains(err.Error(), "caducada") {
+		t.Fatalf("se esperaba error de firma caducada, se obtuvo %v", err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("peticiones = %d, no debe gastar una petición", got)
+	}
+}
+
+func TestURLExpiry(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	if _, expired := URLExpiry("https://x/y.pdf", now); expired {
+		t.Fatal("una URL sin Expires no caduca")
+	}
+	exp, expired := URLExpiry(fmt.Sprintf("https://x/y.pdf?Expires=%d", now.Add(time.Minute).Unix()), now)
+	if expired || !exp.After(now) {
+		t.Fatalf("expiry=%v expired=%v", exp, expired)
+	}
+	if _, expired := URLExpiry(fmt.Sprintf("https://x/y.pdf?Expires=%d", now.Add(-time.Second).Unix()), now); !expired {
+		t.Fatal("debe detectar la caducidad")
 	}
 }

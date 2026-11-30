@@ -44,6 +44,7 @@ Comandos:
   process --all             Procesa todos los XML de watch_directory y termina
   process --all --dry-run   Valida configuración y XML; no autentica ni envía
   list                      Muestra los XML pendientes y cuál enviar (--names)
+  pdf --pending             Descarga los PDFs que faltan según el ledger (--id <ID>)
   interactive               Sesión interactiva (Enter, nº, nombre, r, q)
   help                      Esta ayuda
 
@@ -113,6 +114,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		Configuracion: cfg.Configuracion,
 		MaxRetries:    cfg.MaxRetries,
 		Timeout:       cfg.Timeout(),
+		PDFWait:       cfg.PDFWait(),
 	}, tokens)
 	proc := processor.New(processor.Deps{
 		Config: cfg,
@@ -137,6 +139,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runProcess(ctx, cfg, proc, rest, stdout, stderr)
 	case "list":
 		return runList(cfg, proc, rest, stdout, stderr)
+	case "pdf":
+		return runPDF(ctx, proc, rest, stdout, stderr)
 	case "interactive":
 		if len(rest) > 0 {
 			fmt.Fprintf(stderr, "ERROR: interactive no acepta argumentos (%q)\n", rest[0])
@@ -278,6 +282,66 @@ func runList(cfg *config.Config, proc *processor.Processor, args []string, stdou
 		return ExitOK
 	}
 	newConsole(stdout).candidates(cfg.WatchDirectory, candidates)
+	return ExitOK
+}
+
+func runPDF(ctx context.Context, proc *processor.Processor, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("pdf", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	pending := fs.Bool("pending", false, "descargar los PDFs ausentes según el ledger")
+	id := fs.String("id", "", "limitar a un documento (SETT100065)")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "ERROR: argumento inesperado %q\n", fs.Arg(0))
+		return ExitUsage
+	}
+	if !*pending && *id == "" {
+		fmt.Fprintln(stderr, "ERROR: indique --pending o --id <ID>")
+		return ExitUsage
+	}
+
+	con := newConsole(stdout)
+	work := make([]processor.PendingPDF, 0, 4)
+	for _, item := range proc.PendingPDFs() {
+		if *id != "" {
+			if item.ID != *id {
+				continue
+			}
+			work = append(work, item) // --id reporta también el que ya está
+			continue
+		}
+		if !item.Present {
+			work = append(work, item)
+		}
+	}
+	if *id != "" && len(work) == 0 {
+		fmt.Fprintf(stderr, "ERROR: el ID %q no figura como autorizado en el ledger\n", *id)
+		return ExitFailure
+	}
+	if len(work) == 0 {
+		fmt.Fprintln(stdout, "No hay PDFs pendientes.")
+		return ExitOK
+	}
+
+	failures := 0
+	for _, item := range work {
+		if item.Present {
+			con.pdfLine(true, item.ID, item.Target, "ya estaba")
+			continue
+		}
+		path, err := proc.FetchPDF(ctx, item)
+		if err != nil {
+			con.pdfLine(false, item.ID, item.Target, err.Error())
+			failures++
+			continue
+		}
+		con.pdfLine(true, item.ID, path, "")
+	}
+	if failures > 0 {
+		return ExitFailure
+	}
 	return ExitOK
 }
 

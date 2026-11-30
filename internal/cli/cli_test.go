@@ -2,9 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"novuai-einvoice/internal/processor"
@@ -166,5 +170,63 @@ func TestListEmptyDirectory(t *testing.T) {
 	}
 	if code := Run([]string{"--config", cfgPath, "list", "--names"}, &out, &errb); code != ExitOK {
 		t.Fatalf("code = %d", code)
+	}
+}
+
+func TestPDFPendingDownloadsAndReports(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("%PDF-1.4 recuperado"))
+	}))
+	defer srv.Close()
+
+	cfgPath := testConfig(t)
+	base := filepath.Dir(cfgPath)
+	ledgerPath := filepath.Join(base, "logs", "ledger.jsonl")
+	if err := os.MkdirAll(filepath.Dir(ledgerPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entry := fmt.Sprintf(`{"sha256":"abc","state":"authorized","file":"fe-002.xml","id":"SETT100066","url_pdf":%q}`+"\n", srv.URL+"/doc.pdf")
+	if err := os.WriteFile(ledgerPath, []byte(entry), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errb bytes.Buffer
+	if code := Run([]string{"--config", cfgPath, "pdf", "--pending"}, &out, &errb); code != ExitOK {
+		t.Fatalf("code = %d, stderr = %s", code, errb.String())
+	}
+	target := filepath.Join(base, "pdf", "SETT100066_fe-002.pdf")
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("PDF no descargado: %v (salida=%s)", err, out.String())
+	}
+	if !strings.Contains(out.String(), "SETT100066") {
+		t.Fatalf("salida = %s", out.String())
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("peticiones = %d", got)
+	}
+
+	// Segunda corrida: no hay nada pendiente.
+	out.Reset()
+	if code := Run([]string{"--config", cfgPath, "pdf", "--pending"}, &out, &errb); code != ExitOK {
+		t.Fatalf("code = %d", code)
+	}
+	if !strings.Contains(out.String(), "No hay PDFs pendientes") {
+		t.Fatalf("salida = %s", out.String())
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("no debe volver a descargar, peticiones = %d", got)
+	}
+}
+
+func TestPDFUsage(t *testing.T) {
+	cfgPath := testConfig(t)
+	var out, errb bytes.Buffer
+	if code := Run([]string{"--config", cfgPath, "pdf"}, &out, &errb); code != ExitUsage {
+		t.Fatalf("sin flags: code = %d", code)
+	}
+	if code := Run([]string{"--config", cfgPath, "pdf", "--id", "NO-EXISTE"}, &out, &errb); code != ExitFailure {
+		t.Fatalf("ID desconocido: code = %d", code)
 	}
 }

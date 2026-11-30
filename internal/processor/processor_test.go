@@ -27,6 +27,7 @@ const feXML = `<Fe><Factura><ID>SETT100065</ID></Factura></Fe>`
 type env struct {
 	cfg  *config.Config
 	proc *processor.Processor
+	led  *ledger.Ledger
 	emit *atomic.Int32
 	dirs map[string]string
 }
@@ -117,7 +118,7 @@ func newEnv(t *testing.T, o opts) *env {
 		Stability:        5 * time.Millisecond,
 		StabilityTimeout: 2 * time.Second,
 	})
-	return &env{cfg: cfg, proc: proc, emit: emits, dirs: dirs}
+	return &env{cfg: cfg, proc: proc, led: led, emit: emits, dirs: dirs}
 }
 
 func (e *env) write(t *testing.T, name, body string) string {
@@ -479,5 +480,73 @@ func TestExampleXMLIsWellFormed(t *testing.T) {
 		if bytes.Contains(data, []byte(leaked)) {
 			t.Fatalf("el ejemplo contiene el dato real %q", leaked)
 		}
+	}
+}
+
+func TestPendingPDFsAndFetch(t *testing.T) {
+	e := newEnv(t, opts{})
+	body := `<Fe><Factura><ID>SETT200001</ID></Factura></Fe>`
+	path := e.write(t, "fe-010.xml", body)
+
+	if res := e.proc.Process(context.Background(), path); res.Status != processor.StatusProcessed {
+		t.Fatalf("preparación: %q (%s)", res.Status, res.Detail)
+	}
+	pdf := filepath.Join(e.dirs["pdf"], "SETT100065_fe-010.pdf")
+	if err := os.Remove(pdf); err != nil {
+		t.Fatalf("no se pudo simular la ausencia del PDF: %v", err)
+	}
+
+	pending := e.proc.PendingPDFs()
+	if len(pending) != 1 {
+		t.Fatalf("pendientes = %d, se esperaba 1", len(pending))
+	}
+	item := pending[0]
+	if item.Present {
+		t.Fatal("debe figurar como ausente")
+	}
+	if item.Expired {
+		t.Fatal("la URL de pruebas no lleva Expires")
+	}
+	if item.Target != pdf {
+		t.Fatalf("target = %q, se esperaba %q", item.Target, pdf)
+	}
+
+	got, err := e.proc.FetchPDF(context.Background(), item)
+	if err != nil {
+		t.Fatalf("FetchPDF: %v", err)
+	}
+	if !exists(got) || got != pdf {
+		t.Fatalf("archivo = %q", got)
+	}
+
+	// Segunda vez: no vuelve a descargar.
+	if _, err := e.proc.FetchPDF(context.Background(), item); err != nil {
+		t.Fatalf("FetchPDF idempotente: %v", err)
+	}
+	if n := len(e.proc.PendingPDFs()); n != 1 || !e.proc.PendingPDFs()[0].Present {
+		t.Fatalf("tras descargar debe figurar presente (n=%d)", n)
+	}
+}
+
+func TestPendingPDFsSkipsExpiredLinks(t *testing.T) {
+	e := newEnv(t, opts{})
+	// Entrada autorizada cuyo url_pdf ya expiró.
+	expired := "https://s3.amazonaws.com/bucket/doc.pdf?Expires=1000&Signature=x"
+	if err := e.led.Append(ledger.Entry{
+		SHA256: "deadbeef", State: ledger.StateAuthorized, File: "fe-020.xml",
+		ID: "SETT300001", URLPDF: expired,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pending := e.proc.PendingPDFs()
+	if len(pending) != 1 {
+		t.Fatalf("pendientes = %d", len(pending))
+	}
+	if !pending[0].Expired {
+		t.Fatal("debe detectar la firma caducada")
+	}
+	if _, err := e.proc.FetchPDF(context.Background(), pending[0]); err == nil {
+		t.Fatal("no debe intentar descargar una URL caducada")
 	}
 }

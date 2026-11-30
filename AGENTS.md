@@ -70,8 +70,8 @@ Hard invariants (violating any of these is a defect, not a preference):
 | `cmd/novu-einvoice/` | `main`: `os.Exit(cli.Run(os.Args[1:], os.Stdout, os.Stderr))` |
 | `internal/cli/` | Commands (`start`, `process`, `list`, `interactive`, `help`), `--config` extraction, exit codes, console report |
 | `internal/watcher/` | Polling loop, `seen` state, per-file retry cooldown |
-| `internal/processor/` | Engine (`Process`, `ProcessAll`, `ResolveFile`, `Candidates`) and `ParseFe` XML validation |
-| `internal/api/` | `Emit`, `DownloadPDF`, `BusinessError`/`RetryableError`/`AmbiguousError`/`UnauthorizedError` |
+| `internal/processor/` | Engine (`Process`, `ProcessAll`, `ResolveFile`, `Candidates`, `PendingPDFs`/`FetchPDF`) and `ParseFe` XML validation |
+| `internal/api/` | `Emit`, `DownloadPDF` (own `PDFWait` budget), `URLExpiry`, `BusinessError`/`RetryableError`/`AmbiguousError`/`UnauthorizedError` |
 | `internal/auth/` | B2C `Provider` with in-memory token cache (`TokenSkew = 60s`) |
 | `internal/ledger/` | Append-only JSONL keyed by sha256 |
 | `internal/fsx/` | `WaitStable` (`EmptyGrace`=1s, diagnostics for size-vs-mtime churn), `Move`, `UniquePath`, `WriteUnique`, `SafeName`, `ListXML` |
@@ -131,6 +131,17 @@ cp config.example.json config.json   # fill client_id/client_secret or use NOVU_
 - **Retry arithmetic:** `backoff(attempt) = min(500ms<<attempt, 8s)`;
   `max_retries` counts *extra* attempts (0 → exactly one POST); `Retry-After` is
   honored only when ≤ 8 s; a 401 refresh is not charged to `max_retries`.
+- **The PDF appears late.** The issuer publishes the comprobante seconds after
+  the `200`, so `404 NoSuchKey` on `urlPdf` is retryable inside `PDFWait`
+  (`pdf_wait_seconds`, 0 = one attempt, capped at 12 attempts); `403`
+  (policy/signature/expiry) is terminal, and a URL whose `Expires` already
+  passed is never requested. Never fold the PDF budget into `max_retries`, which
+  governs the non-idempotent POST.
+- **Missing comprobantes are recoverable without the XML.** `PendingPDFs`
+  derives the pending set from the ledger (`authorized` + `url_pdf`) plus the
+  absence of `pdf/{id}_{base}.pdf`; `pdf --pending` repairs it inside the 1-hour
+  signature window. Do not add a `pdf_pending` ledger field: it would be a
+  second source of truth that can drift.
 - **Connectivity proof:** the emission request is wrapped in
   `httptrace.ClientTrace{GotConn}`. Error before `GotConn` → retryable; after →
   ambiguous. Keep that wrapper on any new POST.
@@ -205,7 +216,8 @@ cp config.example.json config.json   # fill client_id/client_secret or use NOVU_
   `TestProcessAmbiguousQuarantinesWithoutResend` (exactly one request),
   `TestProcessMalformedXMLNeverCallsAPI`, `TestProcessPDFFailureStillMovesToProcessed`,
   plus the API tests for 401 refresh, 503 retry, 500 ambiguity, dial-error
-  retry, reason-only rejections (`messages:[null]`) and the console
+  retry, reason-only rejections (`messages:[null]`), the PDF classification
+  (404 retried, 403 terminal, expired link never fetched) and the console
   decoration/alignment tests in `internal/cli/console_test.go`.
 - Tests must stay fast: stability windows are set to 5 ms in tests, timeouts
   ≤ 3 s. Never introduce real sleeps above a second; inject `sleep` where a

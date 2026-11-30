@@ -20,5 +20,6 @@
   "nit": 830052568,
   "configuracion": "default",
   "timeout_seconds": 30,
-  "max_retries": 3
+  "max_retries": 3,
+  "pdf_wait_seconds": 60
 }

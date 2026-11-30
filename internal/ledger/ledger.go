@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
@@ -122,6 +123,23 @@ func (l *Ledger) Append(e Entry) error {
 	}
 	l.entries[e.SHA256] = e
 	return nil
+}
+
+// All returns a snapshot of the last entry per hash, oldest first.
+func (l *Ledger) All() []Entry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]Entry, 0, len(l.entries))
+	for _, e := range l.entries {
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Updated.Equal(out[j].Updated) {
+			return out[i].File < out[j].File
+		}
+		return out[i].Updated.Before(out[j].Updated)
+	})
+	return out
 }
 
 // Close closes the underlying file.

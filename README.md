@@ -48,8 +48,9 @@ directorios se crean si no existen.
   `NOVU_CONFIG`.
 - `execution.mode`: `watcher` | `command` (si falta, `command`, para no quedar
   vigilando por accidente).
-- `timeout_seconds` (default 30, rango 1–300) y `max_retries` (default 3, rango
-  0–10; son **reintentos extra**, no intentos totales).
+- `timeout_seconds` (default 30, rango 1–300), `max_retries` (default 3, rango
+  0–10; son **reintentos extra**, no intentos totales) y `pdf_wait_seconds`
+  (default 60, rango 0–600; `0` = un solo intento de descarga del PDF).
 
 ## Uso
 
@@ -69,6 +70,10 @@ novu-einvoice process --all
 # Saber qué hay pendiente y cuál enviar (no autentica, no envía, no mueve)
 novu-einvoice list
 novu-einvoice list --names      # solo los nombres enviables, uno por línea
+
+# Recuperar comprobantes que no se pudieron descargar (no autentica ni envía)
+novu-einvoice pdf --pending
+novu-einvoice pdf --id SETT100066
 
 # Validar config + XML sin autenticar ni enviar
 novu-einvoice process --all --dry-run
@@ -110,6 +115,30 @@ Enviar:  novu-einvoice process --file fe-001.xml
 `list --names` imprime solo los enviables, sin decoración: pensado para
 `for f in $(novu-einvoice list --names)`. Sale con `0` siempre que el listado
 funcione (es informativo); `2` si la configuración es inválida.
+
+### `pdf`
+
+El comprobante no siempre está en S3 cuando llega el `200`: el emisor lo publica
+segundos después. `process` reintenta la descarga dentro de
+`pdf_wait_seconds` (default 60, `0` = un solo intento); lo que no llegue a
+tiempo se puede completar después, mientras la firma siga vigente (1 h):
+
+```bash
+novu-einvoice pdf --pending        # solo los que faltan
+novu-einvoice pdf --id SETT100066  # uno concreto, informa si ya estaba
+```
+
+```
+✅ SETT100066    pdf/SETT100066_fe-002.pdf   201823 B
+❌ SETT100065    (firma caducada (expiró 14:32): descargue el PDF desde el portal)
+```
+
+No autentica, no hace POST, no mueve XML y no escribe el ledger. El estado
+pendiente se deriva del ledger (`state=authorized` + `url_pdf`) y del archivo en
+`pdf_output_directory`, sin campos nuevos. Una URL con `Expires` vencido no
+gasta ni una petición.
+
+Códigos: `0` todo resuelto · `1` algún PDF irrecuperable · `2` uso/config.
 
 ### Códigos de salida
 
@@ -174,6 +203,8 @@ demostrablemente no llegó al emisor (traza `httptrace.GotConn`):
 | DNS / connect / TLS / 429 / 502 / 503 / 504 | Reintento con backoff `min(500 ms·2ⁿ, 8 s)` hasta `max_retries` |
 | 401 | Invalida el token, renueva y reintenta **una** vez. Si vuelve a fallar, el emisor no acepta el token: el XML queda en `watch_directory` y el proceso sale con `3` |
 | Timeout de respuesta / reset / 500 / 200 ilegible | **Cuarentena**: `logs/{nombre}_ambiguous.json`, XML a `error_directory`, alerta crítica, sin reenvío |
+| PDF `404 NoSuchKey` (aún no publicado) | Reintento dentro de `pdf_wait_seconds`, tope 12 intentos |
+| PDF `403` (firma/caducidad/política) | Terminal: sin reintento, se informa el código S3 |
 
 En `error_directory` quedan el XML y el JSON con la evidencia; verifique en el
 portal antes de reenviar a mano.

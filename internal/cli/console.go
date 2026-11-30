@@ -195,6 +195,19 @@ func (c *console) stateLabel(s processor.CandidateState) string {
 	}
 }
 
+// pdfLine prints one `pdf` row.
+func (c *console) pdfLine(ok bool, id, target, detail string) {
+	icon, color := c.st.glyph("✅", ""), c.st.green
+	if !ok {
+		icon, color = c.st.glyph("❌", ""), c.st.red
+	}
+	line := strings.TrimSpace(icon + " " + color(pad(id, 12)) + "  " + target)
+	if detail != "" {
+		line += "  " + c.st.dim("("+detail+")")
+	}
+	fmt.Fprintln(c.w, line)
+}
+
 func (c *console) dryRow(valid bool, name, detail string) {
 	if valid {
 		fmt.Fprintf(c.w, "%s OK        %s\n", c.st.glyph("✅", ""), name)

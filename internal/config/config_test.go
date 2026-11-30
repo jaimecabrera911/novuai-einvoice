@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeConfig(t *testing.T, body string) string {
@@ -136,5 +137,42 @@ func TestValidateReportsEveryProblem(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Errorf("el mensaje no menciona %q:\n%s", want, msg)
 		}
+	}
+}
+
+func TestPDFWaitSeconds(t *testing.T) {
+	// Ausente → default 60 s.
+	cfg, err := Load(writeConfig(t, validJSON))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.PDFWait(); got != 60*time.Second {
+		t.Fatalf("default pdf_wait = %s", got)
+	}
+
+	// Explícito.
+	withValue := strings.Replace(validJSON, `"max_retries": 3`, `"max_retries": 3, "pdf_wait_seconds": 120`, 1)
+	cfg, err = Load(writeConfig(t, withValue))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.PDFWait(); got != 120*time.Second {
+		t.Fatalf("pdf_wait = %s", got)
+	}
+
+	// 0 desactiva la espera (un intento) y es válido.
+	zero := strings.Replace(validJSON, `"max_retries": 3`, `"max_retries": 3, "pdf_wait_seconds": 0`, 1)
+	cfg, err = Load(writeConfig(t, zero))
+	if err != nil {
+		t.Fatalf("0 debe ser válido: %v", err)
+	}
+	if got := cfg.PDFWait(); got != 0 {
+		t.Fatalf("pdf_wait = %s, se esperaba 0", got)
+	}
+
+	// Fuera de rango.
+	bad := strings.Replace(validJSON, `"max_retries": 3`, `"max_retries": 3, "pdf_wait_seconds": 700`, 1)
+	if _, err := Load(writeConfig(t, bad)); err == nil || !strings.Contains(err.Error(), "pdf_wait_seconds") {
+		t.Fatalf("se esperaba error de rango, se obtuvo %v", err)
 	}
 }

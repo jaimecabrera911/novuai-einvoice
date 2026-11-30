@@ -53,6 +53,9 @@ type Config struct {
 	Configuracion   string `json:"configuracion"`
 	TimeoutSeconds  int    `json:"timeout_seconds"`
 	MaxRetries      int    `json:"max_retries"`
+	// PDFWaitSeconds es el presupuesto para esperar el PDF en S3. nil (clave
+	// ausente) usa el default; 0 desactiva la espera (un solo intento).
+	PDFWaitSeconds *int `json:"pdf_wait_seconds"`
 
 	// Path is the absolute path of the file that was loaded.
 	Path string `json:"-"`
@@ -78,10 +81,20 @@ const (
 	minTimeoutSeconds     = 1
 	maxTimeoutSeconds     = 300
 	maxRetriesLimit       = 10
+	defaultPDFWaitSeconds = 60
+	maxPDFWaitSeconds     = 600
 )
 
 // Timeout is the per-request HTTP timeout.
 func (c *Config) Timeout() time.Duration { return time.Duration(c.TimeoutSeconds) * time.Second }
+
+// PDFWait is how long the downloader waits for the issuer to publish the PDF.
+func (c *Config) PDFWait() time.Duration {
+	if c.PDFWaitSeconds == nil {
+		return defaultPDFWaitSeconds * time.Second
+	}
+	return time.Duration(*c.PDFWaitSeconds) * time.Second
+}
 
 // Directories returns the five output/input directories in validation order.
 func (c *Config) Directories() []string {
@@ -220,6 +233,9 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Configuracion) == "" {
 		add("configuracion es obligatorio")
+	}
+	if c.PDFWaitSeconds != nil && (*c.PDFWaitSeconds < 0 || *c.PDFWaitSeconds > maxPDFWaitSeconds) {
+		add("pdf_wait_seconds debe estar entre 0 y %d (actual: %d)", maxPDFWaitSeconds, *c.PDFWaitSeconds)
 	}
 	if len(problems) > 0 {
 		return fmt.Errorf("configuración inválida:\n  - %s", strings.Join(problems, "\n  - "))

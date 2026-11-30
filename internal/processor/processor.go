@@ -266,7 +266,7 @@ func (p *Processor) attachPDF(ctx context.Context, res *Result, id, original, ur
 		res.Warnings = append(res.Warnings, "la respuesta no incluyó urlPdf")
 		return
 	}
-	name := fsx.SafeName(id) + "_" + fsx.SafeName(strings.TrimSuffix(original, filepath.Ext(original))) + ".pdf"
+	name := pdfName(id, original)
 	// Un replay (o un XML que vuelve) no debe duplicar el comprobante: los
 	// PDF se escriben vía rename, así que un archivo existente está completo.
 	existing := filepath.Join(p.cfg.PDFOutputDirectory, name)
@@ -371,6 +371,12 @@ func (p *Processor) writeJSON(dir, name string, v any) (string, error) {
 }
 
 func artifactName(base string) string { return fsx.SafeName(base) }
+
+// pdfName is the single source of truth for the comprobante filename:
+// {id}_{nombre-del-xml}.pdf.
+func pdfName(id, original string) string {
+	return fsx.SafeName(id) + "_" + fsx.SafeName(strings.TrimSuffix(original, filepath.Ext(original))) + ".pdf"
+}
 
 func hash(data []byte) string {
 	sum := sha256.Sum256(data)
