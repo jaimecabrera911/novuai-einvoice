@@ -89,7 +89,10 @@ go test ./internal/processor/ -run TestProcessSuccess -v # one test
 gofmt -l .                                              # must print nothing
 ./bin/novu-einvoice.exe help
 
-# Cross-compilation (pure Go, no cgo): one command per target
+# Cross-compilation: the script wraps these three and restores the env
+./build.ps1                                            # all targets into bin/
+
+# Or one command per target (pure Go, no cgo)
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/novu-einvoice.exe ./cmd/novu-einvoice
 CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/novu-einvoice-linux-amd64 ./cmd/novu-einvoice
 CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/novu-einvoice-linux-arm64 ./cmd/novu-einvoice

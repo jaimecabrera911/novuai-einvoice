@@ -290,6 +290,32 @@ el archivo esté en la raíz y sin `git add -f`.
 Go puro, sin cgo: el mismo `go build` genera el binario de otra plataforma. No
 hace falta Docker ni una máquina Linux.
 
+**La forma corta** — un script que genera los tres y te deja la tabla de salida:
+
+```powershell
+.\build.ps1                      # windows/amd64 + linux/amd64 + linux/arm64
+.\build.ps1 -Target windows      # solo el .exe de esta máquina
+.\build.ps1 -Target linux        # solo linux/amd64
+.\build.ps1 -Target linux-arm64  # solo linux/arm64
+```
+
+```
+-> windows/amd64  bin\novu-einvoice.exe
+-> linux/amd64  bin\novu-einvoice-linux-amd64
+-> linux/arm64  bin\novu-einvoice-linux-arm64
+
+Name                        MB
+----                        --
+novu-einvoice-linux-amd64 6,13
+novu-einvoice-linux-arm64 5,69
+novu-einvoice.exe         6,32
+```
+
+Si Windows bloquea el script por política de ejecución:
+`powershell -ExecutionPolicy Bypass -File .\build.ps1`.
+
+**A mano** (si prefieres ver cada comando o estás en Linux/macOS):
+
 **bash / Git Bash / WSL:**
 
 ```bash
