@@ -1,0 +1,378 @@
+// Package processor is the trigger-agnostic engine: one XML in, one verdict out.
+package processor
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"novuai-einvoice/internal/api"
+	"novuai-einvoice/internal/auth"
+	"novuai-einvoice/internal/config"
+	"novuai-einvoice/internal/fsx"
+	"novuai-einvoice/internal/ledger"
+)
+
+// Status is the verdict for one file.
+type Status string
+
+const (
+	StatusProcessed Status = "processed" // authorised (now or via ledger replay)
+	StatusFailed    Status = "failed"    // rejected, ambiguous, malformed or unreadable
+)
+
+// Result is what the CLI reports and what decides the exit code.
+type Result struct {
+	File          string
+	Path          string
+	Status        Status
+	ID            string
+	CUFE          string
+	PDF           string
+	Detail        string
+	StatusMessage string // statusMessage del API cuando respondió 200
+	Warnings      []string
+	Left          bool // file stays in watch_directory (retry later)
+	AuthFailure   bool
+	Duration      time.Duration
+}
+
+// Deps are the processor collaborators.
+type Deps struct {
+	Config *config.Config
+	Client *api.Client
+	Ledger *ledger.Ledger
+	Log    *slog.Logger
+	Now    func() time.Time
+	// Stability is the quiet window used to consider a file fully written.
+	Stability        time.Duration
+	StabilityTimeout time.Duration
+}
+
+// Processor implements the dual-mode engine.
+type Processor struct {
+	cfg              *config.Config
+	client           *api.Client
+	led              *ledger.Ledger
+	log              *slog.Logger
+	now              func() time.Time
+	stability        time.Duration
+	stabilityTimeout time.Duration
+}
+
+// New builds a Processor.
+func New(d Deps) *Processor {
+	if d.Log == nil {
+		d.Log = slog.Default()
+	}
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	if d.Stability <= 0 {
+		d.Stability = 200 * time.Millisecond
+	}
+	if d.StabilityTimeout <= 0 {
+		d.StabilityTimeout = 15 * time.Second
+	}
+	return &Processor{
+		cfg:              d.Config,
+		client:           d.Client,
+		led:              d.Ledger,
+		log:              d.Log,
+		now:              d.Now,
+		stability:        d.Stability,
+		stabilityTimeout: d.StabilityTimeout,
+	}
+}
+
+// Process handles a single XML file. It never returns an error: every outcome
+// is a Result so the caller keeps processing the batch.
+func (p *Processor) Process(ctx context.Context, path string) Result {
+	started := time.Now()
+	res := &Result{File: filepath.Base(path), Path: path}
+	finish := func() Result {
+		res.Duration = time.Since(started)
+		return *res
+	}
+	failLeft := func(format string, args ...any) Result {
+		res.Status = StatusFailed
+		res.Detail = fmt.Sprintf(format, args...)
+		res.Left = true
+		return finish()
+	}
+
+	if err := fsx.WaitStable(ctx, path, p.stability, p.stabilityTimeout); err != nil {
+		return failLeft("%v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return failLeft("lectura: %v", err)
+	}
+	sum := hash(data)
+
+	if p.led != nil {
+		if entry, ok := p.led.Get(sum); ok && entry.State == ledger.StateAuthorized {
+			return p.replay(ctx, path, entry, res, finish)
+		}
+	}
+
+	if err := ParseFe(data); err != nil {
+		p.recordFailure(path, sum, failureArtifact{
+			Kind: "malformed_xml",
+			File: res.File,
+			Hash: sum,
+			When: p.now(),
+			Err:  err.Error(),
+		}, "_error.json")
+		res.Status = StatusFailed
+		res.Detail = err.Error()
+		p.moveToError(path, res)
+		return finish()
+	}
+
+	em, err := p.client.Emit(ctx, data)
+	if err != nil {
+		return p.handleEmitError(ctx, path, sum, res, finish, err)
+	}
+
+	res.ID = em.ID
+	res.CUFE = em.CUFE
+	res.StatusMessage = em.StatusMessage
+	res.Status = StatusProcessed
+
+	if p.led != nil {
+		if err := p.led.Append(ledger.Entry{
+			SHA256: sum, State: ledger.StateAuthorized, File: res.File,
+			ID: em.ID, CUFE: em.CUFE, URLPDF: em.URLPDF, StatusMessage: em.StatusMessage,
+		}); err != nil {
+			res.Warnings = append(res.Warnings, "ledger no actualizado: "+err.Error())
+		}
+	}
+	if _, err := p.writeJSON(p.cfg.LogsDirectory, artifactName(em.ID)+"_response.json", em.Raw); err != nil {
+		res.Warnings = append(res.Warnings, "respuesta JSON no guardada: "+err.Error())
+	}
+	p.attachPDF(ctx, res, em.ID, res.File, em.URLPDF)
+
+	// The XML moves last: if this fails, the ledger stops a second POST.
+	if _, err := fsx.Move(path, p.cfg.ProcessedDirectory); err != nil {
+		res.Warnings = append(res.Warnings, "XML no movido a processed (el ledger evita reenvíos): "+err.Error())
+	}
+	p.log.Info("documento autorizado", "id", em.ID, "cufe", em.CUFE,
+		"archivo", res.File, "status", em.StatusMessage)
+	return finish()
+}
+
+// replay completes a document that was already authorised (crash after emit).
+func (p *Processor) replay(ctx context.Context, path string, entry ledger.Entry, res *Result, finish func() Result) Result {
+	res.Status = StatusProcessed
+	res.ID = entry.ID
+	res.CUFE = entry.CUFE
+	res.StatusMessage = entry.StatusMessage
+	res.Detail = "ya autorizado en el ledger: no se reenvió"
+	if entry.URLPDF != "" {
+		p.attachPDF(ctx, res, entry.ID, res.File, entry.URLPDF)
+	}
+	if _, err := fsx.Move(path, p.cfg.ProcessedDirectory); err != nil {
+		res.Detail += "; XML no movido: " + err.Error()
+	}
+	p.log.Info("replay desde ledger", "id", entry.ID, "archivo", res.File,
+		"status", entry.StatusMessage)
+	return finish()
+}
+
+func (p *Processor) handleEmitError(ctx context.Context, path, sum string, res *Result, finish func() Result, err error) Result {
+	res.Status = StatusFailed
+	res.Detail = err.Error()
+
+	var be *api.BusinessError
+	if errors.As(err, &be) {
+		res.AuthFailure = false
+		p.recordFailure(path, sum, failureArtifact{
+			Kind: "rejected", File: res.File, Hash: sum, When: p.now(),
+			HTTPStatus: be.StatusCode, ReasonMessage: be.ReasonMessage,
+			StatusMessage: be.StatusMessage, Reason: be.Reason,
+			Messages: be.Messages, Body: be.Body,
+		}, "_error.json")
+		if p.led != nil {
+			_ = p.led.Append(ledger.Entry{SHA256: sum, State: ledger.StateRejected, File: res.File, Detail: be.Message()})
+		}
+		p.moveToError(path, res)
+		return finish()
+	}
+
+	var ae *api.AmbiguousError
+	if errors.As(err, &ae) {
+		p.recordFailure(path, sum, failureArtifact{
+			Kind: "ambiguous", File: res.File, Hash: sum, When: p.now(),
+			HTTPStatus: ae.StatusCode, Err: ae.Error(),
+			Note: "Resultado desconocido: verificar en el portal antes de reenviar. No se reintentó automáticamente.",
+		}, "_ambiguous.json")
+		if p.led != nil {
+			_ = p.led.Append(ledger.Entry{SHA256: sum, State: ledger.StateAmbiguous, File: res.File, Detail: ae.Error()})
+		}
+		res.Warnings = append(res.Warnings, "CRÍTICO: resultado desconocido, verifique manualmente antes de reenviar")
+		p.moveToError(path, res)
+		return finish()
+	}
+
+	var authErr *auth.Error
+	if errors.As(err, &authErr) {
+		res.AuthFailure = true
+		res.Left = true
+		p.log.Error("autenticación fallida", "detalle", err.Error())
+		return finish()
+	}
+
+	var ue *api.UnauthorizedError
+	if errors.As(err, &ue) {
+		// El emisor rechazó el token incluso tras renovarlo: no es un problema
+		// del archivo, así que se queda en cola y el proceso sale con código 3.
+		res.AuthFailure = true
+		res.Left = true
+		p.log.Error("la API de emisión rechazó el token", "detalle", err.Error())
+		return finish()
+	}
+
+	var re *api.RetryableError
+	if errors.As(err, &re) {
+		res.Left = true
+		res.Detail = "reintentos agotados: " + err.Error()
+		p.log.Warn("reintentos agotados; el archivo queda en espera", "archivo", res.File, "detalle", err.Error())
+		return finish()
+	}
+
+	if ctx.Err() != nil {
+		res.Left = true
+		res.Detail = "cancelado: " + ctx.Err().Error()
+		return finish()
+	}
+
+	// Unknown failure: keep the file so a human can look at it.
+	res.Left = true
+	p.log.Error("fallo inesperado", "archivo", res.File, "detalle", err.Error())
+	return finish()
+}
+
+func (p *Processor) attachPDF(ctx context.Context, res *Result, id, original, urlPDF string) {
+	if urlPDF == "" {
+		res.Warnings = append(res.Warnings, "la respuesta no incluyó urlPdf")
+		return
+	}
+	name := fsx.SafeName(id) + "_" + fsx.SafeName(strings.TrimSuffix(original, filepath.Ext(original))) + ".pdf"
+	// Un replay (o un XML que vuelve) no debe duplicar el comprobante: los
+	// PDF se escriben vía rename, así que un archivo existente está completo.
+	existing := filepath.Join(p.cfg.PDFOutputDirectory, name)
+	if fi, err := os.Stat(existing); err == nil && fi.Size() > 0 {
+		res.PDF = existing
+		return
+	}
+	data, err := p.client.DownloadPDF(ctx, urlPDF)
+	if err != nil {
+		res.Warnings = append(res.Warnings, "CRÍTICO: PDF no descargado, descárguelo manualmente: "+urlPDF+" ("+err.Error()+")")
+		return
+	}
+	dst, err := fsx.WriteUnique(p.cfg.PDFOutputDirectory, name, data)
+	if err != nil {
+		res.Warnings = append(res.Warnings, "PDF descargado pero no guardado: "+err.Error())
+		return
+	}
+	res.PDF = dst
+}
+
+func (p *Processor) moveToError(path string, res *Result) {
+	dst, err := fsx.Move(path, p.cfg.ErrorDirectory)
+	if err != nil {
+		res.Left = true
+		res.Detail += "; XML no movido a error: " + err.Error()
+		return
+	}
+	res.Detail += "; XML en " + dst
+}
+
+// ResolveFile turns a CLI argument into a path: watch_directory first, then
+// the literal path/CWD.
+func (p *Processor) ResolveFile(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", errors.New("nombre de archivo vacío")
+	}
+	if filepath.IsAbs(name) || strings.ContainsAny(name, `/\`) {
+		return name, nil
+	}
+	if cand := filepath.Join(p.cfg.WatchDirectory, name); fsx.Exists(cand) {
+		return cand, nil
+	}
+	if fsx.Exists(name) {
+		return name, nil
+	}
+	return "", fmt.Errorf("%q no existe en %s ni como ruta literal", name, p.cfg.WatchDirectory)
+}
+
+// ProcessAll processes every XML currently in watch_directory, sequentially.
+func (p *Processor) ProcessAll(ctx context.Context) []Result {
+	paths, err := fsx.ListXML(p.cfg.WatchDirectory)
+	if err != nil {
+		return []Result{{File: "*", Status: StatusFailed, Detail: err.Error(), Left: true}}
+	}
+	results := make([]Result, 0, len(paths))
+	for _, path := range paths {
+		if ctx.Err() != nil {
+			break
+		}
+		results = append(results, p.Process(ctx, path))
+	}
+	return results
+}
+
+// Validate checks config directories + XML syntax without authenticating.
+func (p *Processor) Validate(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return ParseFe(data)
+}
+
+type failureArtifact struct {
+	Kind          string          `json:"kind"`
+	File          string          `json:"file"`
+	Hash          string          `json:"sha256"`
+	When          time.Time       `json:"timestamp"`
+	HTTPStatus    int             `json:"http_status,omitempty"`
+	ReasonMessage string          `json:"reasonMessage,omitempty"`
+	StatusMessage string          `json:"statusMessage,omitempty"`
+	Reason        string          `json:"reason,omitempty"`
+	Messages      []api.Message   `json:"messages,omitempty"`
+	Body          json.RawMessage `json:"body,omitempty"`
+	Err           string          `json:"error,omitempty"`
+	Note          string          `json:"note,omitempty"`
+}
+
+func (p *Processor) recordFailure(path, sum string, art failureArtifact, suffix string) {
+	if _, err := p.writeJSON(p.cfg.LogsDirectory, artifactName(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))+suffix, art); err != nil {
+		p.log.Error("no se pudo escribir el artefacto de error", "archivo", path, "detalle", err.Error())
+	}
+}
+
+func (p *Processor) writeJSON(dir, name string, v any) (string, error) {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return fsx.WriteUnique(dir, name, append(data, '\n'))
+}
+
+func artifactName(base string) string { return fsx.SafeName(base) }
+
+func hash(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}

@@ -1,0 +1,398 @@
+// Package cli is the trigger layer for the command mode plus process wiring.
+package cli
+
+import (
+	"bufio"
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"novuai-einvoice/internal/api"
+	"novuai-einvoice/internal/auth"
+	"novuai-einvoice/internal/config"
+	"novuai-einvoice/internal/fsx"
+	"novuai-einvoice/internal/ledger"
+	"novuai-einvoice/internal/processor"
+	"novuai-einvoice/internal/watcher"
+)
+
+// Exit codes (stable contract for Task Scheduler / CI).
+const (
+	ExitOK      = 0
+	ExitFailure = 1 // at least one file failed
+	ExitUsage   = 2 // bad flags or invalid configuration
+	ExitAuth    = 3 // authentication cannot be recovered
+)
+
+const usage = `novu-einvoice — procesamiento de facturación electrónica (DIAN)
+
+Uso:
+  novu-einvoice [--config config.json] [comando] [flags]
+
+Comandos:
+  start                     Arranca según execution.mode (--mode lo sobreescribe)
+  process --file <xml>      Envía un archivo y termina
+  process --all             Procesa todos los XML de watch_directory y termina
+  process --all --dry-run   Valida configuración y XML; no autentica ni envía
+  list                      Muestra los XML pendientes y cuál enviar (--names)
+  interactive               Sesión interactiva (Enter, nº, nombre, r, q)
+  help                      Esta ayuda
+
+Sin comando: watcher si execution.mode=watcher, interactivo si mode=command.
+
+Variables de entorno: NOVU_CONFIG, NOVU_CLIENT_ID, NOVU_CLIENT_SECRET,
+NOVU_API_KEY, NOVU_SAAS_TENANT_ID, NOVU_MODE (ganan sobre config.json).
+
+Códigos de salida: 0 OK · 1 fallo de archivo · 2 configuración/uso · 3 autenticación.
+`
+
+// Run executes the CLI and returns the process exit code.
+func Run(args []string, stdout, stderr io.Writer) int {
+	cfgPath, rest, err := splitGlobal(args)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n\n%s", err, usage)
+		return ExitUsage
+	}
+	if cfgPath == "" {
+		cfgPath = os.Getenv(config.EnvConfigPath)
+	}
+	if cfgPath == "" {
+		cfgPath = "config.json"
+	}
+
+	cmd, rest := "", rest
+	if len(rest) > 0 {
+		cmd, rest = rest[0], rest[1:]
+	}
+	if cmd == "help" || cmd == "-h" || cmd == "--help" || cmd == "-help" {
+		fmt.Fprint(stdout, usage)
+		return ExitOK
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR de configuración: %v\n", err)
+		return ExitUsage
+	}
+	for _, dir := range cfg.Directories() {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			fmt.Fprintf(stderr, "ERROR creando el directorio %s: %v\n", dir, err)
+			return ExitUsage
+		}
+	}
+
+	log := slog.New(newColorHandler(stderr, slog.LevelInfo))
+	led, err := ledger.Open(filepath.Join(cfg.LogsDirectory, "ledger.jsonl"))
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR abriendo el ledger: %v\n", err)
+		return ExitUsage
+	}
+	defer led.Close()
+
+	tokens := auth.New(auth.Config{
+		AuthURL:      cfg.AuthURL,
+		Policy:       cfg.Policy,
+		SaaSTenantID: cfg.SaaSTenantID,
+		APIKey:       cfg.APIKey,
+		ClientID:     cfg.ClientID,
+		ClientSecret: cfg.ClientSecret,
+		Scope:        cfg.Scope,
+	}, &http.Client{Timeout: cfg.Timeout()}, nil)
+	client := api.New(api.Config{
+		BaseURL:       cfg.EmissionBaseURL,
+		NIT:           cfg.NIT,
+		Configuracion: cfg.Configuracion,
+		MaxRetries:    cfg.MaxRetries,
+		Timeout:       cfg.Timeout(),
+	}, tokens)
+	proc := processor.New(processor.Deps{
+		Config: cfg,
+		Client: client,
+		Ledger: led,
+		Log:    log,
+	})
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	switch cmd {
+	case "":
+		if cfg.Execution.Mode == config.ModeWatcher {
+			return runWatcher(ctx, cfg, proc, stdout, stderr, log)
+		}
+		fmt.Fprintln(stdout, "modo command: sesión interactiva (q o Ctrl+C para salir)")
+		return runInteractive(ctx, cfg, proc, os.Stdin, stdout, stderr, log)
+	case "start":
+		return runStart(ctx, cfg, proc, rest, stdout, stderr, log)
+	case "process":
+		return runProcess(ctx, cfg, proc, rest, stdout, stderr)
+	case "list":
+		return runList(cfg, proc, rest, stdout, stderr)
+	case "interactive":
+		if len(rest) > 0 {
+			fmt.Fprintf(stderr, "ERROR: interactive no acepta argumentos (%q)\n", rest[0])
+			return ExitUsage
+		}
+		return runInteractive(ctx, cfg, proc, os.Stdin, stdout, stderr, log)
+	default:
+		fmt.Fprintf(stderr, "ERROR: comando desconocido %q\n\n%s", cmd, usage)
+		return ExitUsage
+	}
+}
+
+func runStart(ctx context.Context, cfg *config.Config, proc *processor.Processor, args []string, stdout, stderr io.Writer, log *slog.Logger) int {
+	fs := flag.NewFlagSet("start", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	mode := fs.String("mode", "", "watcher|command")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "ERROR: argumento inesperado %q\n", fs.Arg(0))
+		return ExitUsage
+	}
+	m := cfg.Execution.Mode
+	if *mode != "" {
+		m = config.Mode(strings.TrimSpace(*mode))
+	}
+	switch m {
+	case config.ModeWatcher:
+		return runWatcher(ctx, cfg, proc, stdout, stderr, log)
+	case config.ModeCommand:
+		fmt.Fprintln(stdout, "modo command: sesión interactiva (q o Ctrl+C para salir)")
+		return runInteractive(ctx, cfg, proc, os.Stdin, stdout, stderr, log)
+	default:
+		fmt.Fprintf(stderr, "ERROR: modo inválido %q (use watcher o command)\n", m)
+		return ExitUsage
+	}
+}
+
+func runProcess(ctx context.Context, cfg *config.Config, proc *processor.Processor, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("process", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	file := fs.String("file", "", "XML a enviar (nombre en watch_directory o ruta)")
+	all := fs.Bool("all", false, "procesar todos los XML presentes")
+	dry := fs.Bool("dry-run", false, "validar sin autenticar ni enviar")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "ERROR: argumento inesperado %q\n", fs.Arg(0))
+		return ExitUsage
+	}
+	if *file != "" && *all {
+		fmt.Fprintln(stderr, "ERROR: --file y --all son excluyentes")
+		return ExitUsage
+	}
+	if *file == "" && !*all {
+		fmt.Fprintln(stderr, "ERROR: indique --file <xml> o --all")
+		return ExitUsage
+	}
+	if *dry {
+		return runDry(cfg, proc, *file, stdout, stderr)
+	}
+	if *file != "" {
+		path, err := proc.ResolveFile(*file)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return ExitFailure
+		}
+		res := proc.Process(ctx, path)
+		newConsole(stdout).result(res)
+		return exitFor(res)
+	}
+	con := newConsole(stdout)
+	results := proc.ProcessAll(ctx)
+	for _, r := range results {
+		con.result(r)
+	}
+	con.summary(results)
+	return exitFor(results...)
+}
+
+func runDry(cfg *config.Config, proc *processor.Processor, file string, stdout, stderr io.Writer) int {
+	var paths []string
+	if file != "" {
+		path, err := proc.ResolveFile(file)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return ExitFailure
+		}
+		paths = []string{path}
+	} else {
+		found, err := fsx.ListXML(cfg.WatchDirectory)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return ExitFailure
+		}
+		paths = found
+	}
+	con := newConsole(stdout)
+	invalid := 0
+	for _, path := range paths {
+		if err := proc.Validate(path); err != nil {
+			con.dryRow(false, filepath.Base(path), err.Error())
+			invalid++
+			continue
+		}
+		con.dryRow(true, filepath.Base(path), "")
+	}
+	fmt.Fprintf(stdout, "dry-run: %d archivo(s), %d inválido(s); no se autenticó ni se envió nada\n", len(paths), invalid)
+	if invalid > 0 {
+		return ExitFailure
+	}
+	return ExitOK
+}
+
+func runList(cfg *config.Config, proc *processor.Processor, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	names := fs.Bool("names", false, "solo nombres enviables, uno por línea")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "ERROR: argumento inesperado %q\n", fs.Arg(0))
+		return ExitUsage
+	}
+	candidates, err := proc.Candidates()
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return ExitFailure
+	}
+	if *names {
+		for _, c := range candidates {
+			if c.State.Sendable() {
+				fmt.Fprintln(stdout, c.File)
+			}
+		}
+		return ExitOK
+	}
+	newConsole(stdout).candidates(cfg.WatchDirectory, candidates)
+	return ExitOK
+}
+
+func runWatcher(ctx context.Context, cfg *config.Config, proc *processor.Processor, stdout, stderr io.Writer, log *slog.Logger) int {
+	w := watcher.New(proc, cfg.WatchDirectory, time.Second, log)
+	con := newConsole(stdout)
+	w.Report = con.result
+	log.Info("watcher iniciado",
+		"directorio", cfg.WatchDirectory,
+		"procesar_existentes", cfg.Execution.ProcessExistingOnStart,
+		"pdf", cfg.PDFOutputDirectory)
+	if err := w.Run(ctx, cfg.Execution.ProcessExistingOnStart); err != nil {
+		fmt.Fprintf(stderr, "ERROR watcher: %v\n", err)
+		return ExitFailure
+	}
+	log.Info("watcher detenido")
+	return ExitOK
+}
+
+func runInteractive(ctx context.Context, cfg *config.Config, proc *processor.Processor, in io.Reader, stdout, stderr io.Writer, log *slog.Logger) int {
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 0, 4*1024), 1<<20)
+	paths, err := fsx.ListXML(cfg.WatchDirectory)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return ExitFailure
+	}
+	for {
+		if ctx.Err() != nil {
+			fmt.Fprintln(stdout)
+			return ExitOK
+		}
+		fmt.Fprintf(stdout, "\nPendientes en %s (%d):\n", cfg.WatchDirectory, len(paths))
+		for i, p := range paths {
+			fmt.Fprintf(stdout, "  %2d) %s\n", i+1, filepath.Base(p))
+		}
+		fmt.Fprint(stdout, "Enter=procesar todo · nº=archivo · nombre=archivo · r=refrescar · q=salir > ")
+		if !sc.Scan() {
+			fmt.Fprintln(stdout)
+			return ExitOK
+		}
+		line := strings.TrimSpace(sc.Text())
+		switch {
+		case line == "q" || line == "quit" || line == "exit":
+			return ExitOK
+		case line == "r":
+			// fallthrough to refresh
+		case line == "":
+			results := proc.ProcessAll(ctx)
+			con := newConsole(stdout)
+			for _, r := range results {
+				con.result(r)
+			}
+			con.summary(results)
+		default:
+			if n, err := strconv.Atoi(line); err == nil {
+				if n < 1 || n > len(paths) {
+					fmt.Fprintf(stdout, "número fuera de rango (1..%d)\n", len(paths))
+					break
+				}
+				newConsole(stdout).result(proc.Process(ctx, paths[n-1]))
+				break
+			}
+			path, err := proc.ResolveFile(line)
+			if err != nil {
+				fmt.Fprintf(stdout, "ERROR: %v\n", err)
+				break
+			}
+			newConsole(stdout).result(proc.Process(ctx, path))
+		}
+		if paths, err = fsx.ListXML(cfg.WatchDirectory); err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return ExitFailure
+		}
+	}
+}
+
+func exitFor(results ...processor.Result) int {
+	authFailure, failed := false, false
+	for _, r := range results {
+		if r.AuthFailure {
+			authFailure = true
+		}
+		if r.Status != processor.StatusProcessed {
+			failed = true
+		}
+	}
+	if authFailure {
+		return ExitAuth
+	}
+	if failed {
+		return ExitFailure
+	}
+	return ExitOK
+}
+
+// splitGlobal extracts --config/-c wherever it appears.
+func splitGlobal(args []string) (string, []string, error) {
+	var cfgPath string
+	rest := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "--config" || a == "-c":
+			if i+1 >= len(args) {
+				return "", nil, fmt.Errorf("%s requiere una ruta", a)
+			}
+			cfgPath = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--config="):
+			cfgPath = strings.TrimPrefix(a, "--config=")
+		case strings.HasPrefix(a, "-c="):
+			cfgPath = strings.TrimPrefix(a, "-c=")
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return cfgPath, rest, nil
+}

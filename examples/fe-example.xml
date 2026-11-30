@@ -1,0 +1,110 @@
+<Fe>
+    <Encabezado>
+        <FechaEmision>2026-01-15</FechaEmision>
+        <HoraEmision>09:30:00</HoraEmision>
+        <TipoDocumento>380</TipoDocumento>
+        <Prefijo>SETT</Prefijo>
+        <FolioAutorizado>00000001</FolioAutorizado>
+        <Operacion>10</Operacion>
+    </Encabezado>
+    <CondicionesDePago>
+        <NumeroCuota/>
+        <FechaVencimiento>2026-01-30</FechaVencimiento>
+        <DescripcionPago>CREDITO</DescripcionPago>
+        <MedioDePago>1</MedioDePago>
+        <MonedaCuota />
+        <ValorCuota />
+        <CondicionPago>2</CondicionPago>
+    </CondicionesDePago>
+    <Emisor>
+        <TipoOrganizacion>1</TipoOrganizacion>
+        <TipoIdentificacion>31</TipoIdentificacion>
+        <Identificacion>900123456</Identificacion>
+        <Dv>7</Dv>
+        <RazonSocial>EMPRESA EMISORA DE PRUEBA S.A.S.</RazonSocial>
+        <ActividadEconomica>06201</ActividadEconomica>
+        <Regimen>48</Regimen>
+        <IdDepartamento>11</IdDepartamento>
+        <IdMunicipio>11001</IdMunicipio>
+        <Direccion>CALLE 1 2 3 OF. 101</Direccion>
+        <CodigoPais>CO</CodigoPais>
+        <Pais>COLOMBIA</Pais>
+        <Email>emisora@example.com</Email>
+    </Emisor>
+    <Receptor>
+        <TipoOrganizacion>1</TipoOrganizacion>
+        <TipoIdentificacion>31</TipoIdentificacion>
+        <Identificacion>900654321</Identificacion>
+        <Dv>8</Dv>
+        <RazonSocial>CLIENTE DE PRUEBA S.A.S.</RazonSocial>
+        <ActividadEconomica>00001</ActividadEconomica>
+        <Regimen>48</Regimen>
+        <IdDepartamento>11</IdDepartamento>
+        <IdMunicipio>11001</IdMunicipio>
+        <Direccion>CARRERA 4 5 6</Direccion>
+        <CodigoPais>CO</CodigoPais>
+        <Pais>COLOMBIA</Pais>
+        <Email>cliente@example.com</Email>
+    </Receptor>
+    <Totales>
+        <BaseAfecta>.00</BaseAfecta>
+        <BaseExcluida>100000.00</BaseExcluida>
+        <Descuento>.00</Descuento>
+        <Recargo>.00</Recargo>
+        <Moneda>COP</Moneda>
+        <TotalIva>.00</TotalIva>
+        <TotalIca>.00</TotalIca>
+        <TotalmpoConsumo>.00</TotalmpoConsumo>
+        <TotalOtrosImp>.00</TotalOtrosImp>
+        <TotalAnticipos>.00</TotalAnticipos>
+        <TotalFactura>100000.00</TotalFactura>
+        <TotalaPagar>100000.00</TotalaPagar>
+    </Totales>
+    <TaxTotal>
+        <BaseTaxTotal>100000.00</BaseTaxTotal>
+        <CodigoTax>06</CodigoTax>
+        <NombreTax>RF. RENTA</NombreTax>
+        <PorcTax>3.50</PorcTax>
+        <ValorTax>3500.00</ValorTax>
+        <RedondeoTax>000.00</RedondeoTax>
+        <Unidades>          </Unidades>
+    </TaxTotal>
+    <TaxTotal>
+        <BaseTaxTotal>100000.00</BaseTaxTotal>
+        <CodigoTax>07</CodigoTax>
+        <NombreTax>RF. ICA</NombreTax>
+        <PorcTax>9.66</PorcTax>
+        <ValorTax>9660.00</ValorTax>
+        <RedondeoTax>000.00</RedondeoTax>
+        <Unidades>          </Unidades>
+    </TaxTotal>
+    <Detalles>
+        <NumeroLinea>01</NumeroLinea>
+        <CodigoItem>010106</CodigoItem>
+        <CantidadItem>1.00</CantidadItem>
+        <UnidadMedida>94 </UnidadMedida>
+        <DescripcionItem>SERVICIO DE PRUEBA (EXCLUIDO)</DescripcionItem>
+        <ItemAfecto>false </ItemAfecto>
+        <ValorItem>60000.00</ValorItem>
+        <PorcentajeImpuesto>000.00</PorcentajeImpuesto>
+        <TotalItem>60000.00</TotalItem>
+        <TextoItem> - Item de ejemplo</TextoItem>
+    </Detalles>
+    <Detalles>
+        <NumeroLinea>02</NumeroLinea>
+        <CodigoItem>010204</CodigoItem>
+        <CantidadItem>1.00</CantidadItem>
+        <UnidadMedida>94 </UnidadMedida>
+        <DescripcionItem>SEGUNDO SERVICIO DE PRUEBA (EXCLUIDO)</DescripcionItem>
+        <ItemAfecto>false </ItemAfecto>
+        <ValorItem>40000.00</ValorItem>
+        <PorcentajeImpuesto>000.00</PorcentajeImpuesto>
+        <TotalItem>40000.00</TotalItem>
+        <TextoItem> - Item de ejemplo</TextoItem>
+    </Detalles>
+    <Adicionales>
+        <Nota>Documento de ejemplo con datos ficticios. No corresponde a una factura real.</Nota>
+        <OrdenDeCompra>00000001</OrdenDeCompra>
+        <ReferenciaReciboNumeroDocumento>NR-00001</ReferenciaReciboNumeroDocumento>
+    </Adicionales>
+</Fe>

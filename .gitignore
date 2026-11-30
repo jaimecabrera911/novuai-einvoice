@@ -1,0 +1,29 @@
+# Local configuration holds credentials: never commit it.
+config.json
+
+# Runtime directories: keep the folder, ignore its contents.
+# The negation only works because the *contents* are ignored, not the directory.
+in/*
+!in/.gitkeep
+
+processed/*
+!processed/.gitkeep
+
+error/*
+!error/.gitkeep
+
+pdf/*
+!pdf/.gitkeep
+
+logs/*
+!logs/.gitkeep
+
+# Everything an operator drops in the watch directory is data, not code.
+*.xml
+!examples/*.xml
+
+# Build output.
+bin/
+*.exe
+*.test
+*.out

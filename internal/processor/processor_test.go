@@ -1,0 +1,483 @@
+package processor_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"novuai-einvoice/internal/api"
+	"novuai-einvoice/internal/auth"
+	"novuai-einvoice/internal/config"
+	"novuai-einvoice/internal/ledger"
+	"novuai-einvoice/internal/processor"
+)
+
+const feXML = `<Fe><Factura><ID>SETT100065</ID></Factura></Fe>`
+
+type env struct {
+	cfg  *config.Config
+	proc *processor.Processor
+	emit *atomic.Int32
+	dirs map[string]string
+}
+
+type opts struct {
+	emit    http.HandlerFunc
+	pdf     http.HandlerFunc
+	timeout time.Duration
+}
+
+func newEnv(t *testing.T, o opts) *env {
+	t.Helper()
+	base := t.TempDir()
+	dirs := map[string]string{}
+	for _, name := range []string{"in", "processed", "error", "pdf", "logs"} {
+		dirs[name] = filepath.Join(base, name)
+		if err := os.MkdirAll(dirs[name], 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if o.timeout == 0 {
+		o.timeout = 3 * time.Second
+	}
+	emits := &atomic.Int32{}
+	if o.emit == nil {
+		o.emit = func(w http.ResponseWriter, r *http.Request) {
+			emits.Add(1)
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"trackId":       "trk",
+				"statusMessage": "autorizada",
+				"id":            "SETT100065",
+				"cufe":          "cufe-abc",
+				"urlPdf":        "http://" + r.Host + "/pdf",
+				"succeeded":     true,
+				"messages":      []any{},
+			})
+		}
+	}
+	if o.pdf == nil {
+		o.pdf = func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("%PDF-1.4 fake")) }
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"tok","token_type":"Bearer","expires_in":3600}`))
+	})
+	mux.HandleFunc("/emit", o.emit)
+	mux.HandleFunc("/pdf", o.pdf)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	cfg := &config.Config{
+		Execution:          config.Execution{Mode: config.ModeCommand},
+		WatchDirectory:     dirs["in"],
+		ProcessedDirectory: dirs["processed"],
+		ErrorDirectory:     dirs["error"],
+		PDFOutputDirectory: dirs["pdf"],
+		LogsDirectory:      dirs["logs"],
+		AuthURL:            srv.URL + "/token",
+		Policy:             "policy",
+		ClientID:           "cid",
+		ClientSecret:       "secret",
+		Scope:              "scope",
+		EmissionBaseURL:    srv.URL + "/emit",
+		NIT:                830052568,
+		Configuracion:      "default",
+		TimeoutSeconds:     int(o.timeout.Seconds()),
+		MaxRetries:         0,
+	}
+	tokens := auth.New(auth.Config{
+		AuthURL: cfg.AuthURL, Policy: cfg.Policy, ClientID: cfg.ClientID,
+		ClientSecret: cfg.ClientSecret, Scope: cfg.Scope,
+	}, &http.Client{Timeout: o.timeout}, nil)
+	client := api.New(api.Config{
+		BaseURL: cfg.EmissionBaseURL, NIT: cfg.NIT, Configuracion: cfg.Configuracion,
+		MaxRetries: cfg.MaxRetries, Timeout: o.timeout,
+	}, tokens)
+	led, err := ledger.Open(filepath.Join(dirs["logs"], "ledger.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = led.Close() })
+	proc := processor.New(processor.Deps{
+		Config: cfg, Client: client, Ledger: led,
+		Log:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Stability:        5 * time.Millisecond,
+		StabilityTimeout: 2 * time.Second,
+	})
+	return &env{cfg: cfg, proc: proc, emit: emits, dirs: dirs}
+}
+
+func (e *env) write(t *testing.T, name, body string) string {
+	t.Helper()
+	path := filepath.Join(e.dirs["in"], name)
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func TestProcessSuccessThenLedgerReplay(t *testing.T) {
+	e := newEnv(t, opts{})
+	path := e.write(t, "factura01.xml", feXML)
+
+	res := e.proc.Process(context.Background(), path)
+	if res.Status != processor.StatusProcessed {
+		t.Fatalf("status = %q (%s)", res.Status, res.Detail)
+	}
+	if res.ID != "SETT100065" || res.CUFE != "cufe-abc" {
+		t.Fatalf("identificadores = %+v", res)
+	}
+	if res.StatusMessage != "autorizada" {
+		t.Fatalf("statusMessage del 200 = %q, se esperaba que se propagara", res.StatusMessage)
+	}
+	if !exists(filepath.Join(e.dirs["pdf"], "SETT100065_factura01.pdf")) {
+		t.Fatalf("PDF no guardado; warnings=%v", res.Warnings)
+	}
+	if !exists(filepath.Join(e.dirs["processed"], "factura01.xml")) {
+		t.Fatal("XML no movido a processed")
+	}
+	if exists(path) {
+		t.Fatal("el XML sigue en watch_directory")
+	}
+	if !exists(filepath.Join(e.dirs["logs"], "SETT100065_response.json")) {
+		t.Fatal("response JSON no guardado")
+	}
+	if got := e.emit.Load(); got != 1 {
+		t.Fatalf("emisiones = %d, se esperaba 1", got)
+	}
+
+	// El XML reaparece (move fallido o ERP que vuelve a dejarlo): el ledger
+	// debe evitar el segundo POST.
+	again := e.write(t, "factura01.xml", feXML)
+	res2 := e.proc.Process(context.Background(), again)
+	if res2.Status != processor.StatusProcessed {
+		t.Fatalf("replay status = %q", res2.Status)
+	}
+	if !strings.Contains(res2.Detail, "ledger") {
+		t.Fatalf("detalle = %q, se esperaba mención al ledger", res2.Detail)
+	}
+	if res2.StatusMessage != "autorizada" {
+		t.Fatalf("el replay debe conservar el statusMessage del ledger, se obtuvo %q", res2.StatusMessage)
+	}
+	if got := e.emit.Load(); got != 1 {
+		t.Fatalf("emisiones tras replay = %d, se esperaba 1 (no reenviar)", got)
+	}
+	if !exists(filepath.Join(e.dirs["processed"], "factura01_2.xml")) {
+		t.Fatal("el replay debía mover el XML a processed")
+	}
+	// El replay no debe duplicar el comprobante ya descargado.
+	entries, err := os.ReadDir(e.dirs["pdf"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		names := make([]string, 0, len(entries))
+		for _, en := range entries {
+			names = append(names, en.Name())
+		}
+		t.Fatalf("el replay duplicó el PDF: %v", names)
+	}
+}
+
+func TestProcessRejectedGoesToErrorDir(t *testing.T) {
+	e := newEnv(t, opts{emit: func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"reasonMessage":"NIT no autorizado","statusMessage":"rechazada","messages":[{"code":"FAB01"}]}`))
+	}})
+	path := e.write(t, "factura02.xml", feXML)
+
+	res := e.proc.Process(context.Background(), path)
+	if res.Status != processor.StatusFailed {
+		t.Fatalf("status = %q", res.Status)
+	}
+	if !strings.Contains(res.Detail, "NIT no autorizado") {
+		t.Fatalf("detalle = %q", res.Detail)
+	}
+	if !exists(filepath.Join(e.dirs["error"], "factura02.xml")) {
+		t.Fatal("XML no movido a error")
+	}
+	artifact := filepath.Join(e.dirs["logs"], "factura02_error.json")
+	if !exists(artifact) {
+		t.Fatal("artefacto _error.json no escrito")
+	}
+	data, _ := os.ReadFile(artifact)
+	if !strings.Contains(string(data), "rejected") {
+		t.Fatalf("artefacto = %s", data)
+	}
+}
+
+func TestProcessAmbiguousQuarantinesWithoutResend(t *testing.T) {
+	var calls atomic.Int32
+	e := newEnv(t, opts{
+		timeout: 150 * time.Millisecond,
+		emit: func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			time.Sleep(400 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"succeeded":true,"id":"SETT1"}`))
+		},
+	})
+	path := e.write(t, "factura03.xml", feXML)
+
+	res := e.proc.Process(context.Background(), path)
+	if res.Status != processor.StatusFailed {
+		t.Fatalf("status = %q", res.Status)
+	}
+	if !strings.Contains(res.Detail, "desconocido") {
+		t.Fatalf("detalle = %q", res.Detail)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("peticiones = %d, se esperaba 1 (cuarentena, sin reintento)", got)
+	}
+	if !exists(filepath.Join(e.dirs["error"], "factura03.xml")) {
+		t.Fatal("XML no movido a error")
+	}
+	if !exists(filepath.Join(e.dirs["logs"], "factura03_ambiguous.json")) {
+		t.Fatal("artefacto _ambiguous.json no escrito")
+	}
+}
+
+func TestProcessMalformedXMLNeverCallsAPI(t *testing.T) {
+	e := newEnv(t, opts{})
+	path := e.write(t, "roto.xml", "<Fe><Factura>")
+
+	res := e.proc.Process(context.Background(), path)
+	if res.Status != processor.StatusFailed {
+		t.Fatalf("status = %q", res.Status)
+	}
+	if !strings.Contains(strings.ToLower(res.Detail), "xml") {
+		t.Fatalf("detalle = %q", res.Detail)
+	}
+	if got := e.emit.Load(); got != 0 {
+		t.Fatalf("emisiones = %d, se esperaba 0", got)
+	}
+	if !exists(filepath.Join(e.dirs["error"], "roto.xml")) {
+		t.Fatal("XML no movido a error")
+	}
+	artifact := filepath.Join(e.dirs["logs"], "roto_error.json")
+	data, err := os.ReadFile(artifact)
+	if err != nil {
+		t.Fatalf("artefacto: %v", err)
+	}
+	if !strings.Contains(string(data), "malformed_xml") {
+		t.Fatalf("artefacto = %s", data)
+	}
+}
+
+func TestProcessPDFFailureStillMovesToProcessed(t *testing.T) {
+	e := newEnv(t, opts{pdf: func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}})
+	path := e.write(t, "factura04.xml", feXML)
+
+	res := e.proc.Process(context.Background(), path)
+	if res.Status != processor.StatusProcessed {
+		t.Fatalf("status = %q (%s)", res.Status, res.Detail)
+	}
+	if !exists(filepath.Join(e.dirs["processed"], "factura04.xml")) {
+		t.Fatal("una factura autorizada debe moverse a processed aunque falle el PDF")
+	}
+	joined := strings.Join(res.Warnings, " | ")
+	if !strings.Contains(joined, "PDF no descargado") || !strings.Contains(joined, "/pdf") {
+		t.Fatalf("advertencia crítica ausente: %v", res.Warnings)
+	}
+}
+
+func TestProcessAll(t *testing.T) {
+	e := newEnv(t, opts{})
+	e.write(t, "a.xml", feXML)
+	e.write(t, "b.xml", `<Fe><Factura><ID>SETT100066</ID></Factura></Fe>`)
+	e.write(t, "nota.txt", "ignorar")
+
+	results := e.proc.ProcessAll(context.Background())
+	if len(results) != 2 {
+		t.Fatalf("resultados = %d, se esperaba 2", len(results))
+	}
+	for _, r := range results {
+		if r.Status != processor.StatusProcessed {
+			t.Fatalf("%s: %q (%s)", r.File, r.Status, r.Detail)
+		}
+	}
+	entries, _ := os.ReadDir(e.dirs["processed"])
+	if len(entries) != 2 {
+		t.Fatalf("processed = %d archivos", len(entries))
+	}
+}
+
+func TestResolveFile(t *testing.T) {
+	e := newEnv(t, opts{})
+	path := e.write(t, "factura05.xml", feXML)
+
+	got, err := e.proc.ResolveFile("factura05.xml")
+	if err != nil || got != path {
+		t.Fatalf("ResolveFile = %q, %v", got, err)
+	}
+	if _, err := e.proc.ResolveFile("no-existe.xml"); err == nil {
+		t.Fatal("se esperaba error para un archivo inexistente")
+	}
+}
+
+func TestParseFe(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		ok   bool
+	}{
+		{"válido", feXML, true},
+		{"minúsculas", `<fe><x/></fe>`, true},
+		{"raíz incorrecta", `<Factura/>`, false},
+		{"truncado", `<Fe><Factura>`, false},
+		{"vacío", ``, false},
+		{"sin raíz", `<?xml version="1.0"?>`, false},
+	}
+	for _, c := range cases {
+		err := processor.ParseFe([]byte(c.body))
+		if c.ok && err != nil {
+			t.Errorf("%s: error inesperado %v", c.name, err)
+		}
+		if !c.ok && err == nil {
+			t.Errorf("%s: se esperaba error", c.name)
+		}
+	}
+}
+
+func TestProcessRejectedTokenIsAuthFailureAndKeepsFile(t *testing.T) {
+	var calls atomic.Int32
+	e := newEnv(t, opts{emit: func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"message":"Unauthorized"}`))
+	}})
+	path := e.write(t, "factura06.xml", feXML)
+
+	res := e.proc.Process(context.Background(), path)
+	if res.Status != processor.StatusFailed {
+		t.Fatalf("status = %q", res.Status)
+	}
+	if !res.AuthFailure {
+		t.Fatalf("AuthFailure = false; un 401 persistente debe salir con código 3")
+	}
+	if !res.Left {
+		t.Fatal("el archivo debe quedarse en watch_directory")
+	}
+	if !exists(path) {
+		t.Fatal("el XML no debe moverse a error por un fallo de autenticación")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("peticiones = %d, se esperaba 2 (401 → renovar token → reintentar)", got)
+	}
+}
+
+func TestCandidatesClassifiesWithoutSideEffects(t *testing.T) {
+	e := newEnv(t, opts{})
+	e.write(t, "fe-001.xml", feXML)
+	e.write(t, "fe-002.xml", "<Fe><Factura>")
+	e.write(t, "fe-003.xml", "")
+	e.write(t, "nota.txt", "ignorar")
+
+	// fe-004 se envía y luego reaparece: el ledger debe marcarlo autorizado.
+	path := e.write(t, "fe-004.xml", `<Fe><Factura><ID>DUP</ID></Factura></Fe>`)
+	if res := e.proc.Process(context.Background(), path); res.Status != processor.StatusProcessed {
+		t.Fatalf("preparación: %q (%s)", res.Status, res.Detail)
+	}
+	e.write(t, "fe-004.xml", `<Fe><Factura><ID>DUP</ID></Factura></Fe>`)
+
+	candidates, err := e.proc.Candidates()
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	states := map[string]processor.CandidateState{}
+	for _, c := range candidates {
+		states[c.File] = c.State
+	}
+	if len(candidates) != 4 {
+		t.Fatalf("candidatos = %d (%v), se esperaban 4", len(candidates), states)
+	}
+	if _, ok := states["nota.txt"]; ok {
+		t.Fatal("los archivos que no son .xml no son candidatos")
+	}
+	want := map[string]processor.CandidateState{
+		"fe-001.xml": processor.CandidateReady,
+		"fe-002.xml": processor.CandidateInvalid,
+		"fe-003.xml": processor.CandidateEmpty,
+		"fe-004.xml": processor.CandidateAuthorized,
+	}
+	for file, state := range want {
+		if states[file] != state {
+			t.Errorf("%s: estado = %q, se esperaba %q", file, states[file], state)
+		}
+	}
+	if !processor.CandidateReady.Sendable() || processor.CandidateAuthorized.Sendable() {
+		t.Fatal("Sendable mal definido")
+	}
+
+	// Listar no mueve ni reenvía nada.
+	if got := e.emit.Load(); got != 1 {
+		t.Fatalf("emisiones = %d, listar no debe enviar", got)
+	}
+	if !exists(filepath.Join(e.dirs["in"], "fe-001.xml")) {
+		t.Fatal("listar no debe mover archivos")
+	}
+}
+
+func TestCandidatesMarksRejectedFromLedger(t *testing.T) {
+	e := newEnv(t, opts{emit: func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"reasonMessage":"NIT no autorizado"}`))
+	}})
+	body := `<Fe><Factura><ID>R1</ID></Factura></Fe>`
+	path := e.write(t, "rechazada.xml", body)
+	if res := e.proc.Process(context.Background(), path); res.Status != processor.StatusFailed {
+		t.Fatalf("preparación: %q", res.Status)
+	}
+	// El ERP vuelve a dejar el mismo contenido: el ledger lo marca rechazado.
+	e.write(t, "rechazada.xml", body)
+
+	candidates, err := e.proc.Candidates()
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(candidates) != 1 {
+		t.Fatalf("candidatos = %d", len(candidates))
+	}
+	if candidates[0].State != processor.CandidateRejected {
+		t.Fatalf("estado = %q, se esperaba rejected (%s)", candidates[0].State, candidates[0].Note)
+	}
+	if candidates[0].State.Sendable() {
+		t.Fatal("un contenido ya rechazado no debe marcarse enviable")
+	}
+}
+
+func TestExampleXMLIsWellFormed(t *testing.T) {
+	// El ejemplo versionado debe seguir sirviendo para `--dry-run`: si alguien
+	// lo edita y lo rompe, esto falla antes de publicarlo.
+	data, err := os.ReadFile(filepath.Join("..", "..", "examples", "fe-example.xml"))
+	if err != nil {
+		t.Fatalf("no se pudo leer examples/fe-example.xml: %v", err)
+	}
+	if err := processor.ParseFe(data); err != nil {
+		t.Fatalf("examples/fe-example.xml no es válido: %v", err)
+	}
+	for _, leaked := range []string{"830052568", "800221079", "ARIES", "TODO HIERROS", "24101580962"} {
+		if bytes.Contains(data, []byte(leaked)) {
+			t.Fatalf("el ejemplo contiene el dato real %q", leaked)
+		}
+	}
+}
