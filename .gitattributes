@@ -1,0 +1,4 @@
+* text=auto
+
+# Los scripts POSIX deben conservar LF aunque el checkout sea en Windows.
+*.sh text eol=lf

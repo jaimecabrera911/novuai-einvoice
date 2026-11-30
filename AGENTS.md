@@ -89,8 +89,9 @@ go test ./internal/processor/ -run TestProcessSuccess -v # one test
 gofmt -l .                                              # must print nothing
 ./bin/novu-einvoice.exe help
 
-# Cross-compilation: the script wraps these three and restores the env
-./build.ps1                                            # all targets into bin/
+# Cross-compilation: one script per shell wraps the three commands below
+./build.ps1                                            # all targets (Windows)
+sh build.sh                                            # all targets (Linux/macOS)
 
 # Or one command per target (pure Go, no cgo)
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/novu-einvoice.exe ./cmd/novu-einvoice
@@ -111,6 +112,9 @@ cp config.example.json config.json   # fill client_id/client_secret or use NOVU_
   (`in/*` + `!in/.gitkeep`): a directory-level ignore would make the `.gitkeep`
   itself invisible. `examples/fe-example.xml` is the only XML in git and must
   stay redacted — its test fails if real NITs, names or bank accounts reappear.
+- **Shell scripts stay LF.** `.gitattributes` pins `*.sh text eol=lf`: a CRLF
+  checkout makes `sh build.sh` fail with `$'\r': command not found`. Never
+  commit a `.sh` written by a CRLF editor without normalising it.
 - **Stdlib only.** `go.mod` has no `require` and there is no `go.sum`. Adding a
   dependency is an architecture decision, not a convenience.
 - **Auth vs file failures.** `*api.UnauthorizedError` (401 even after the token

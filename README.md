@@ -290,14 +290,29 @@ el archivo esté en la raíz y sin `git add -f`.
 Go puro, sin cgo: el mismo `go build` genera el binario de otra plataforma. No
 hace falta Docker ni una máquina Linux.
 
-**La forma corta** — un script que genera los tres y te deja la tabla de salida:
+**La forma corta** — un script que genera los tres y te deja la tabla de salida.
+Hay uno por shell, con los mismos targets y la misma salida:
 
 ```powershell
+# Windows (PowerShell)
 .\build.ps1                      # windows/amd64 + linux/amd64 + linux/arm64
 .\build.ps1 -Target windows      # solo el .exe de esta máquina
 .\build.ps1 -Target linux        # solo linux/amd64
 .\build.ps1 -Target linux-arm64  # solo linux/arm64
 ```
+
+```bash
+# Linux / macOS / Git Bash
+sh build.sh                      # las tres plataformas
+sh build.sh linux                # solo linux/amd64
+sh build.sh linux-arm64          # solo linux/arm64
+sh build.sh windows              # solo windows/amd64
+OUT=dist sh build.sh             # otro directorio de salida
+```
+
+`build.sh` está versionado con `eol=lf` (`.gitattributes`), así que no se rompe
+al clonar desde Windows. Si el bit de ejecución no sobrevivió al checkout,
+`sh build.sh` funciona igual; o `chmod +x build.sh` una vez.
 
 ```
 -> windows/amd64  bin\novu-einvoice.exe
