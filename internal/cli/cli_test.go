@@ -230,3 +230,54 @@ func TestPDFUsage(t *testing.T) {
 		t.Fatalf("ID desconocido: code = %d", code)
 	}
 }
+
+func TestInstallCreatesConfigDirsLedgerAndDB(t *testing.T) {
+	base := t.TempDir()
+	cfgPath := filepath.Join(base, "config.json")
+
+	var out, errb bytes.Buffer
+	if code := Run([]string{"--config", cfgPath, "--install"}, &out, &errb); code != ExitOK {
+		t.Fatalf("--install code = %d, stderr = %s", code, errb.String())
+	}
+	if !strings.Contains(out.String(), "config.json creado") {
+		t.Fatalf("salida inesperada:\n%s", out.String())
+	}
+	for _, p := range []string{
+		cfgPath,
+		filepath.Join(base, "in"),
+		filepath.Join(base, "processed"),
+		filepath.Join(base, "error"),
+		filepath.Join(base, "pdf"),
+		filepath.Join(base, "logs"),
+		filepath.Join(base, "logs", "ledger.jsonl"),
+		filepath.Join(base, "logs", "einvoice.db"),
+	} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("falta %s tras --install: %v", p, err)
+		}
+	}
+
+	// Second run must keep existing config.json intact.
+	custom := strings.Replace(out.String(), "config.json creado", "", 1)
+	_ = custom
+	origBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modified := strings.Replace(string(origBytes), `"nit": 830052568`, `"nit": 900123456`, 1)
+	if err := os.WriteFile(cfgPath, []byte(modified), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := Run([]string{"--config", cfgPath, "install"}, &out, &errb); code != ExitOK {
+		t.Fatalf("segundo install code = %d, stderr = %s", code, errb.String())
+	}
+	if !strings.Contains(out.String(), "config.json existente") {
+		t.Fatalf("debe conservar config.json existente:\n%s", out.String())
+	}
+	afterBytes, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(afterBytes), "900123456") {
+		t.Fatal("install sobrescribió config.json existente")
+	}
+}

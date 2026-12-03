@@ -38,6 +38,7 @@ type Config struct {
 	ErrorDirectory     string `json:"error_directory"`
 	PDFOutputDirectory string `json:"pdf_output_directory"`
 	LogsDirectory      string `json:"logs_directory"`
+	DatabasePath       string `json:"database_path"`
 
 	AuthURL      string `json:"auth_url"`
 	Policy       string `json:"policy"`
@@ -272,4 +273,9 @@ func (c *Config) resolvePaths() {
 	c.ErrorDirectory = resolve(c.ErrorDirectory)
 	c.PDFOutputDirectory = resolve(c.PDFOutputDirectory)
 	c.LogsDirectory = resolve(c.LogsDirectory)
+	if strings.TrimSpace(c.DatabasePath) == "" {
+		c.DatabasePath = filepath.Join(c.LogsDirectory, "einvoice.db")
+	} else {
+		c.DatabasePath = resolve(c.DatabasePath)
+	}
 }

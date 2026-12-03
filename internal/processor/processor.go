@@ -19,6 +19,7 @@ import (
 	"novuai-einvoice/internal/config"
 	"novuai-einvoice/internal/fsx"
 	"novuai-einvoice/internal/ledger"
+	"novuai-einvoice/internal/store"
 )
 
 // Status is the verdict for one file.
@@ -50,6 +51,7 @@ type Deps struct {
 	Config *config.Config
 	Client *api.Client
 	Ledger *ledger.Ledger
+	Store  *store.Store
 	Log    *slog.Logger
 	Now    func() time.Time
 	// Stability is the quiet window used to consider a file fully written.
@@ -62,6 +64,7 @@ type Processor struct {
 	cfg              *config.Config
 	client           *api.Client
 	led              *ledger.Ledger
+	store            *store.Store
 	log              *slog.Logger
 	now              func() time.Time
 	stability        time.Duration
@@ -86,6 +89,7 @@ func New(d Deps) *Processor {
 		cfg:              d.Config,
 		client:           d.Client,
 		led:              d.Ledger,
+		store:            d.Store,
 		log:              d.Log,
 		now:              d.Now,
 		stability:        d.Stability,
@@ -110,10 +114,22 @@ func (p *Processor) Process(ctx context.Context, path string) Result {
 	}
 
 	if err := fsx.WaitStable(ctx, path, p.stability, p.stabilityTimeout); err != nil {
+		p.saveError(store.ErrorRecord{
+			FileName:  res.File,
+			ErrorKind: "io",
+			Message:   err.Error(),
+			Timestamp: p.now(),
+		})
 		return failLeft("%v", err)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
+		p.saveError(store.ErrorRecord{
+			FileName:  res.File,
+			ErrorKind: "io",
+			Message:   err.Error(),
+			Timestamp: p.now(),
+		})
 		return failLeft("lectura: %v", err)
 	}
 	sum := hash(data)
@@ -132,6 +148,21 @@ func (p *Processor) Process(ctx context.Context, path string) Result {
 			When: p.now(),
 			Err:  err.Error(),
 		}, "_error.json")
+		p.saveInvoice(store.InvoiceRecord{
+			SHA256:    sum,
+			FileName:  res.File,
+			Status:    store.StatusFalloDefinitivo,
+			Substatus: "malformed",
+			LastError: err.Error(),
+			Timestamp: p.now(),
+		})
+		p.saveError(store.ErrorRecord{
+			SHA256:    sum,
+			FileName:  res.File,
+			ErrorKind: "xml",
+			Message:   err.Error(),
+			Timestamp: p.now(),
+		})
 		res.Status = StatusFailed
 		res.Detail = err.Error()
 		p.moveToError(path, res)
@@ -159,7 +190,21 @@ func (p *Processor) Process(ctx context.Context, path string) Result {
 	if _, err := p.writeJSON(p.cfg.LogsDirectory, artifactName(em.ID)+"_response.json", em.Raw); err != nil {
 		res.Warnings = append(res.Warnings, "respuesta JSON no guardada: "+err.Error())
 	}
-	p.attachPDF(ctx, res, em.ID, res.File, em.URLPDF)
+	p.attachPDF(ctx, res, sum, em.ID, res.File, em.URLPDF)
+	p.saveInvoice(store.InvoiceRecord{
+		SHA256:        sum,
+		InvoiceID:     em.ID,
+		FileName:      res.File,
+		CUFE:          em.CUFE,
+		TrackID:       em.TrackID,
+		Status:        store.StatusEnviado,
+		Substatus:     "authorized",
+		StatusMessage: em.StatusMessage,
+		PDFDownloaded: res.PDF != "",
+		PDFPath:       res.PDF,
+		URLPDF:        em.URLPDF,
+		Timestamp:     p.now(),
+	})
 
 	// The XML moves last: if this fails, the ledger stops a second POST.
 	if _, err := fsx.Move(path, p.cfg.ProcessedDirectory); err != nil {
@@ -178,7 +223,12 @@ func (p *Processor) replay(ctx context.Context, path string, entry ledger.Entry,
 	res.StatusMessage = entry.StatusMessage
 	res.Detail = "ya autorizado en el ledger: no se reenvió"
 	if entry.URLPDF != "" {
-		p.attachPDF(ctx, res, entry.ID, res.File, entry.URLPDF)
+		p.attachPDF(ctx, res, entry.SHA256, entry.ID, res.File, entry.URLPDF)
+		if res.PDF != "" && p.store != nil {
+			if err := p.store.MarkPDFDownloaded(entry.ID, res.File, res.PDF, p.now()); err != nil {
+				p.log.Warn("sqlite no actualizado", "error", err)
+			}
+		}
 	}
 	if _, err := fsx.Move(path, p.cfg.ProcessedDirectory); err != nil {
 		res.Detail += "; XML no movido: " + err.Error()
@@ -204,6 +254,23 @@ func (p *Processor) handleEmitError(ctx context.Context, path, sum string, res *
 		if p.led != nil {
 			_ = p.led.Append(ledger.Entry{SHA256: sum, State: ledger.StateRejected, File: res.File, Detail: be.Message()})
 		}
+		p.saveInvoice(store.InvoiceRecord{
+			SHA256:    sum,
+			FileName:  res.File,
+			Status:    store.StatusFalloDefinitivo,
+			Substatus: "rejected",
+			LastError: be.Message(),
+			Timestamp: p.now(),
+		})
+		p.saveError(store.ErrorRecord{
+			SHA256:     sum,
+			FileName:   res.File,
+			ErrorKind:  "business",
+			HTTPStatus: be.StatusCode,
+			Message:    be.Message(),
+			RawBody:    string(be.Body),
+			Timestamp:  p.now(),
+		})
 		p.moveToError(path, res)
 		return finish()
 	}
@@ -218,6 +285,22 @@ func (p *Processor) handleEmitError(ctx context.Context, path, sum string, res *
 		if p.led != nil {
 			_ = p.led.Append(ledger.Entry{SHA256: sum, State: ledger.StateAmbiguous, File: res.File, Detail: ae.Error()})
 		}
+		p.saveInvoice(store.InvoiceRecord{
+			SHA256:    sum,
+			FileName:  res.File,
+			Status:    store.StatusFalloDefinitivo,
+			Substatus: "ambiguous",
+			LastError: ae.Error(),
+			Timestamp: p.now(),
+		})
+		p.saveError(store.ErrorRecord{
+			SHA256:     sum,
+			FileName:   res.File,
+			ErrorKind:  "ambiguous",
+			HTTPStatus: ae.StatusCode,
+			Message:    ae.Error(),
+			Timestamp:  p.now(),
+		})
 		res.Warnings = append(res.Warnings, "CRÍTICO: resultado desconocido, verifique manualmente antes de reenviar")
 		p.moveToError(path, res)
 		return finish()
@@ -227,6 +310,21 @@ func (p *Processor) handleEmitError(ctx context.Context, path, sum string, res *
 	if errors.As(err, &authErr) {
 		res.AuthFailure = true
 		res.Left = true
+		p.saveInvoice(store.InvoiceRecord{
+			SHA256:    sum,
+			FileName:  res.File,
+			Status:    store.StatusPendiente,
+			Substatus: "auth_error",
+			LastError: err.Error(),
+			Timestamp: p.now(),
+		})
+		p.saveError(store.ErrorRecord{
+			SHA256:    sum,
+			FileName:  res.File,
+			ErrorKind: "auth",
+			Message:   err.Error(),
+			Timestamp: p.now(),
+		})
 		p.log.Error("autenticación fallida", "detalle", err.Error())
 		return finish()
 	}
@@ -237,6 +335,22 @@ func (p *Processor) handleEmitError(ctx context.Context, path, sum string, res *
 		// del archivo, así que se queda en cola y el proceso sale con código 3.
 		res.AuthFailure = true
 		res.Left = true
+		p.saveInvoice(store.InvoiceRecord{
+			SHA256:    sum,
+			FileName:  res.File,
+			Status:    store.StatusPendiente,
+			Substatus: "auth_error",
+			LastError: err.Error(),
+			Timestamp: p.now(),
+		})
+		p.saveError(store.ErrorRecord{
+			SHA256:     sum,
+			FileName:   res.File,
+			ErrorKind:  "auth",
+			HTTPStatus: 401,
+			Message:    err.Error(),
+			Timestamp:  p.now(),
+		})
 		p.log.Error("la API de emisión rechazó el token", "detalle", err.Error())
 		return finish()
 	}
@@ -245,6 +359,22 @@ func (p *Processor) handleEmitError(ctx context.Context, path, sum string, res *
 	if errors.As(err, &re) {
 		res.Left = true
 		res.Detail = "reintentos agotados: " + err.Error()
+		p.saveInvoice(store.InvoiceRecord{
+			SHA256:    sum,
+			FileName:  res.File,
+			Status:    store.StatusPendiente,
+			Substatus: "retryable",
+			LastError: res.Detail,
+			Timestamp: p.now(),
+		})
+		p.saveError(store.ErrorRecord{
+			SHA256:     sum,
+			FileName:   res.File,
+			ErrorKind:  "retryable",
+			HTTPStatus: re.StatusCode,
+			Message:    res.Detail,
+			Timestamp:  p.now(),
+		})
 		p.log.Warn("reintentos agotados; el archivo queda en espera", "archivo", res.File, "detalle", err.Error())
 		return finish()
 	}
@@ -252,16 +382,39 @@ func (p *Processor) handleEmitError(ctx context.Context, path, sum string, res *
 	if ctx.Err() != nil {
 		res.Left = true
 		res.Detail = "cancelado: " + ctx.Err().Error()
+		p.saveInvoice(store.InvoiceRecord{
+			SHA256:    sum,
+			FileName:  res.File,
+			Status:    store.StatusPendiente,
+			Substatus: "canceled",
+			LastError: res.Detail,
+			Timestamp: p.now(),
+		})
 		return finish()
 	}
 
 	// Unknown failure: keep the file so a human can look at it.
 	res.Left = true
+	p.saveInvoice(store.InvoiceRecord{
+		SHA256:    sum,
+		FileName:  res.File,
+		Status:    store.StatusPendiente,
+		Substatus: "unexpected",
+		LastError: err.Error(),
+		Timestamp: p.now(),
+	})
+	p.saveError(store.ErrorRecord{
+		SHA256:    sum,
+		FileName:  res.File,
+		ErrorKind: "unexpected",
+		Message:   err.Error(),
+		Timestamp: p.now(),
+	})
 	p.log.Error("fallo inesperado", "archivo", res.File, "detalle", err.Error())
 	return finish()
 }
 
-func (p *Processor) attachPDF(ctx context.Context, res *Result, id, original, urlPDF string) {
+func (p *Processor) attachPDF(ctx context.Context, res *Result, sum, id, original, urlPDF string) {
 	if urlPDF == "" {
 		res.Warnings = append(res.Warnings, "la respuesta no incluyó urlPdf")
 		return
@@ -276,15 +429,49 @@ func (p *Processor) attachPDF(ctx context.Context, res *Result, id, original, ur
 	}
 	data, err := p.client.DownloadPDF(ctx, urlPDF)
 	if err != nil {
+		p.saveError(store.ErrorRecord{
+			SHA256:    sum,
+			InvoiceID: id,
+			FileName:  original,
+			ErrorKind: "pdf",
+			Message:   err.Error(),
+			Timestamp: p.now(),
+		})
 		res.Warnings = append(res.Warnings, "CRÍTICO: PDF no descargado, descárguelo manualmente: "+urlPDF+" ("+err.Error()+")")
 		return
 	}
 	dst, err := fsx.WriteUnique(p.cfg.PDFOutputDirectory, name, data)
 	if err != nil {
+		p.saveError(store.ErrorRecord{
+			SHA256:    sum,
+			InvoiceID: id,
+			FileName:  original,
+			ErrorKind: "pdf",
+			Message:   err.Error(),
+			Timestamp: p.now(),
+		})
 		res.Warnings = append(res.Warnings, "PDF descargado pero no guardado: "+err.Error())
 		return
 	}
 	res.PDF = dst
+}
+
+func (p *Processor) saveInvoice(rec store.InvoiceRecord) {
+	if p.store == nil {
+		return
+	}
+	if err := p.store.UpsertInvoice(rec); err != nil {
+		p.log.Warn("sqlite factura no actualizada", "error", err)
+	}
+}
+
+func (p *Processor) saveError(rec store.ErrorRecord) {
+	if p.store == nil {
+		return
+	}
+	if err := p.store.RecordError(rec); err != nil {
+		p.log.Warn("sqlite error no registrado", "error", err)
+	}
 }
 
 func (p *Processor) moveToError(path string, res *Result) {

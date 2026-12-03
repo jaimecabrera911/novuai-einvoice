@@ -176,3 +176,24 @@ func TestPDFWaitSeconds(t *testing.T) {
 		t.Fatalf("se esperaba error de rango, se obtuvo %v", err)
 	}
 }
+
+func TestDatabasePathDefaultAndExplicit(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validJSON))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	wantDefault := filepath.Join(cfg.LogsDirectory, "einvoice.db")
+	if cfg.DatabasePath != wantDefault {
+		t.Fatalf("default DatabasePath = %q, want %q", cfg.DatabasePath, wantDefault)
+	}
+
+	custom := strings.Replace(validJSON, `"logs_directory": "./logs"`, `"logs_directory": "./logs", "database_path": "./data/custom.db"`, 1)
+	cfg, err = Load(writeConfig(t, custom))
+	if err != nil {
+		t.Fatalf("Load custom: %v", err)
+	}
+	wantCustom := filepath.Join(cfg.Dir, "data", "custom.db")
+	if cfg.DatabasePath != wantCustom {
+		t.Fatalf("custom DatabasePath = %q, want %q", cfg.DatabasePath, wantCustom)
+	}
+}

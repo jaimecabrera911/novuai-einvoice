@@ -20,6 +20,7 @@ import (
 	"novuai-einvoice/internal/config"
 	"novuai-einvoice/internal/ledger"
 	"novuai-einvoice/internal/processor"
+	"novuai-einvoice/internal/store"
 )
 
 const feXML = `<Fe><Factura><ID>SETT100065</ID></Factura></Fe>`
@@ -28,6 +29,7 @@ type env struct {
 	cfg  *config.Config
 	proc *processor.Processor
 	led  *ledger.Ledger
+	st   *store.Store
 	emit *atomic.Int32
 	dirs map[string]string
 }
@@ -112,13 +114,18 @@ func newEnv(t *testing.T, o opts) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = led.Close() })
+	st, err := store.Open(filepath.Join(dirs["logs"], "einvoice.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
 	proc := processor.New(processor.Deps{
-		Config: cfg, Client: client, Ledger: led,
+		Config: cfg, Client: client, Ledger: led, Store: st,
 		Log:              slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Stability:        5 * time.Millisecond,
 		StabilityTimeout: 2 * time.Second,
 	})
-	return &env{cfg: cfg, proc: proc, led: led, emit: emits, dirs: dirs}
+	return &env{cfg: cfg, proc: proc, led: led, st: st, emit: emits, dirs: dirs}
 }
 
 func (e *env) write(t *testing.T, name, body string) string {
@@ -548,5 +555,66 @@ func TestPendingPDFsSkipsExpiredLinks(t *testing.T) {
 	}
 	if _, err := e.proc.FetchPDF(context.Background(), pending[0]); err == nil {
 		t.Fatal("no debe intentar descargar una URL caducada")
+	}
+}
+
+func TestProcessorPersistsToSQLite(t *testing.T) {
+	var mode atomic.Int32 // 0: 503 retryable, 1: 200 ok, 2: 200 business reject
+	e := newEnv(t, opts{
+		emit: func(w http.ResponseWriter, r *http.Request) {
+			switch mode.Load() {
+			case 0:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 1:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"trackId": "t1", "statusMessage": "autorizada", "id": "SETT100065",
+					"cufe": "cufe1", "urlPdf": "http://" + r.Host + "/pdf", "succeeded": true, "messages": []any{},
+				})
+			case 2:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"succeeded": false, "reason": "NIT inválido", "messages": []any{nil},
+				})
+			}
+		},
+	})
+
+	// 1) Retryable 503 -> pendiente
+	f1 := e.write(t, "f1.xml", feXML)
+	if r := e.proc.Process(context.Background(), f1); !r.Left {
+		t.Fatalf("expected Left=true on 503, got %+v", r)
+	}
+	var st1 string
+	if err := e.st.DB().QueryRow(`SELECT status FROM invoices WHERE file_name = 'f1.xml'`).Scan(&st1); err != nil || st1 != string(store.StatusPendiente) {
+		t.Fatalf("f1 status = %q, err=%v", st1, err)
+	}
+
+	// 2) Same file succeeds on next attempt -> enviado with pdf_downloaded=1 and attempts=2
+	mode.Store(1)
+	if r := e.proc.Process(context.Background(), f1); r.Status != processor.StatusProcessed {
+		t.Fatalf("expected StatusProcessed, got %+v", r)
+	}
+	var attempts, pdfDL int
+	if err := e.st.DB().QueryRow(`SELECT status, attempts, pdf_downloaded FROM invoices WHERE file_name = 'f1.xml'`).Scan(&st1, &attempts, &pdfDL); err != nil {
+		t.Fatal(err)
+	}
+	if st1 != string(store.StatusEnviado) || attempts != 2 || pdfDL != 1 {
+		t.Fatalf("f1 after success: status=%q attempts=%d pdf_downloaded=%d", st1, attempts, pdfDL)
+	}
+
+	// 3) Business rejection -> fallo_definitivo + row in errors
+	mode.Store(2)
+	f2 := e.write(t, "f2.xml", `<Fe><Factura><ID>SETT100066</ID></Factura></Fe>`)
+	e.proc.Process(context.Background(), f2)
+	var st2, sub2 string
+	if err := e.st.DB().QueryRow(`SELECT status, substatus FROM invoices WHERE file_name = 'f2.xml'`).Scan(&st2, &sub2); err != nil {
+		t.Fatal(err)
+	}
+	if st2 != string(store.StatusFalloDefinitivo) || sub2 != "rejected" {
+		t.Fatalf("f2 status=%q sub=%q", st2, sub2)
+	}
+	var errCount int
+	_ = e.st.DB().QueryRow(`SELECT COUNT(*) FROM errors WHERE error_kind = 'business' AND file_name = 'f2.xml'`).Scan(&errCount)
+	if errCount != 1 {
+		t.Fatalf("expected 1 business error row, got %d", errCount)
 	}
 }

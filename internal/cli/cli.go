@@ -22,6 +22,7 @@ import (
 	"novuai-einvoice/internal/fsx"
 	"novuai-einvoice/internal/ledger"
 	"novuai-einvoice/internal/processor"
+	"novuai-einvoice/internal/store"
 	"novuai-einvoice/internal/watcher"
 )
 
@@ -46,6 +47,7 @@ Comandos:
   list                      Muestra los XML pendientes y cuál enviar (--names)
   pdf --pending             Descarga los PDFs que faltan según el ledger (--id <ID>)
   interactive               Sesión interactiva (Enter, nº, nombre, r, q)
+  install / --install       Crea config.json (si falta), directorios, ledger y BD SQLite
   help                      Esta ayuda
 
 Sin comando: watcher si execution.mode=watcher, interactivo si mode=command.
@@ -78,6 +80,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, usage)
 		return ExitOK
 	}
+	if cmd == "install" || cmd == "--install" || cmd == "-install" {
+		return runInstall(cfgPath, rest, stdout, stderr)
+	}
 
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -91,13 +96,23 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	log := slog.New(newColorHandler(stderr, slog.LevelInfo))
 	led, err := ledger.Open(filepath.Join(cfg.LogsDirectory, "ledger.jsonl"))
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR abriendo el ledger: %v\n", err)
 		return ExitUsage
 	}
 	defer led.Close()
+
+	st, err := store.Open(cfg.DatabasePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "ADVERTENCIA: no se pudo abrir SQLite (%s): %v\n", cfg.DatabasePath, err)
+	} else {
+		defer st.Close()
+		if err := st.BackfillLedger(led.All(), cfg.PDFOutputDirectory, processor.PDFName); err != nil {
+			fmt.Fprintf(stderr, "ADVERTENCIA: backfill SQLite: %v\n", err)
+		}
+	}
+	log := slog.New(newSQLiteLogHandler(newColorHandler(stderr, slog.LevelInfo), st))
 
 	tokens := auth.New(auth.Config{
 		AuthURL:      cfg.AuthURL,
@@ -120,6 +135,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		Config: cfg,
 		Client: client,
 		Ledger: led,
+		Store:  st,
 		Log:    log,
 	})
 
@@ -417,6 +433,79 @@ func runInteractive(ctx context.Context, cfg *config.Config, proc *processor.Pro
 			return ExitFailure
 		}
 	}
+}
+
+func runInstall(cfgPath string, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		fmt.Fprintf(stderr, "ERROR: install no acepta argumentos (%q)\n", args[0])
+		return ExitUsage
+	}
+	absCfg, err := filepath.Abs(cfgPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR ruta de configuración %q: %v\n", cfgPath, err)
+		return ExitUsage
+	}
+	createdCfg := false
+	if _, err := os.Stat(absCfg); os.IsNotExist(err) {
+		if err := os.MkdirAll(filepath.Dir(absCfg), 0o755); err != nil {
+			fmt.Fprintf(stderr, "ERROR creando directorio para %s: %v\n", absCfg, err)
+			return ExitUsage
+		}
+		if err := os.WriteFile(absCfg, []byte(config.DefaultJSON), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR escribiendo %s: %v\n", absCfg, err)
+			return ExitFailure
+		}
+		createdCfg = true
+	} else if err != nil {
+		fmt.Fprintf(stderr, "ERROR verificando %s: %v\n", absCfg, err)
+		return ExitFailure
+	}
+
+	cfg, err := config.Load(absCfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR de configuración: %v\n", err)
+		return ExitUsage
+	}
+	for _, dir := range cfg.Directories() {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			fmt.Fprintf(stderr, "ERROR creando el directorio %s: %v\n", dir, err)
+			return ExitFailure
+		}
+	}
+	ledPath := filepath.Join(cfg.LogsDirectory, "ledger.jsonl")
+	led, err := ledger.Open(ledPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR abriendo el ledger %s: %v\n", ledPath, err)
+		return ExitFailure
+	}
+	entries := led.All()
+	_ = led.Close()
+
+	st, err := store.Open(cfg.DatabasePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR inicializando SQLite %s: %v\n", cfg.DatabasePath, err)
+		return ExitFailure
+	}
+	if err := st.BackfillLedger(entries, cfg.PDFOutputDirectory, processor.PDFName); err != nil {
+		_ = st.Close()
+		fmt.Fprintf(stderr, "ERROR importando ledger a SQLite: %v\n", err)
+		return ExitFailure
+	}
+	_ = st.Close()
+
+	if createdCfg {
+		fmt.Fprintf(stdout, "[OK] config.json creado: %s\n", absCfg)
+	} else {
+		fmt.Fprintf(stdout, "[OK] config.json existente: %s\n", absCfg)
+	}
+	fmt.Fprintf(stdout, "[OK] directorios listos: in=%s processed=%s error=%s pdf=%s logs=%s\n",
+		cfg.WatchDirectory, cfg.ProcessedDirectory, cfg.ErrorDirectory, cfg.PDFOutputDirectory, cfg.LogsDirectory)
+	fmt.Fprintf(stdout, "[OK] ledger listo: %s\n", ledPath)
+	fmt.Fprintf(stdout, "[OK] base de datos SQLite lista: %s\n", cfg.DatabasePath)
+	if createdCfg {
+		fmt.Fprintln(stdout, "Recuerda configurar client_id, client_secret, saas_tenant_id, api_key y nit en config.json.")
+	}
+	return ExitOK
 }
 
 func exitFor(results ...processor.Result) int {

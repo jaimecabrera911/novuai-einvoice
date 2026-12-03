@@ -10,6 +10,7 @@ import (
 	"novuai-einvoice/internal/api"
 	"novuai-einvoice/internal/fsx"
 	"novuai-einvoice/internal/ledger"
+	"novuai-einvoice/internal/store"
 )
 
 // PendingPDF is one authorised document whose comprobante is not on disk.
@@ -62,9 +63,37 @@ func (p *Processor) FetchPDF(ctx context.Context, item PendingPDF) (string, erro
 	}
 	data, err := p.client.DownloadPDF(ctx, item.URLPDF)
 	if err != nil {
+		p.saveError(store.ErrorRecord{
+			InvoiceID: item.ID,
+			FileName:  item.File,
+			ErrorKind: "pdf",
+			Message:   err.Error(),
+			Timestamp: p.now(),
+		})
 		return "", err
 	}
-	return fsx.WriteUnique(p.cfg.PDFOutputDirectory, filepath.Base(item.Target), data)
+	dst, err := fsx.WriteUnique(p.cfg.PDFOutputDirectory, filepath.Base(item.Target), data)
+	if err != nil {
+		p.saveError(store.ErrorRecord{
+			InvoiceID: item.ID,
+			FileName:  item.File,
+			ErrorKind: "pdf",
+			Message:   err.Error(),
+			Timestamp: p.now(),
+		})
+		return "", err
+	}
+	if p.store != nil {
+		if err := p.store.MarkPDFDownloaded(item.ID, item.File, dst, p.now()); err != nil {
+			p.log.Warn("sqlite no actualizado", "error", err)
+		}
+	}
+	return dst, nil
+}
+
+// PDFName returns the canonical filename {id}_{nombre-del-xml}.pdf.
+func PDFName(id, original string) string {
+	return pdfName(id, original)
 }
 
 func hasContent(path string) bool {

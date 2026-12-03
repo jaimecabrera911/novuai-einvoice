@@ -8,6 +8,7 @@
   "error_directory": "./error",
   "pdf_output_directory": "./pdf",
   "logs_directory": "./logs",
+  "database_path": "./logs/einvoice.db",
   "auth_url": "https://facturaeb2c.b2clogin.com/facturaeb2c.onmicrosoft.com/oauth2/v2.0/token",
   "policy": "B2C_1A_FE_CLIENT_CREDENTIALS_V30_DEV",
   "saas_tenant_id": "",

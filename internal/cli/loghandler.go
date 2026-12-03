@@ -2,11 +2,14 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"strings"
 	"sync"
+
+	"novuai-einvoice/internal/store"
 )
 
 // colorHandler is a compact slog.Handler that colourises the level token and
@@ -90,4 +93,73 @@ func levelColor(l slog.Level) string {
 	default:
 		return ansiCyan
 	}
+}
+
+// sqliteLogHandler tees slog records to both a primary handler and SQLite.
+type sqliteLogHandler struct {
+	next  slog.Handler
+	store *store.Store
+	attrs []slog.Attr
+	group string
+}
+
+func newSQLiteLogHandler(next slog.Handler, st *store.Store) slog.Handler {
+	if st == nil {
+		return next
+	}
+	return &sqliteLogHandler{next: next, store: st}
+}
+
+func (h *sqliteLogHandler) Enabled(ctx context.Context, l slog.Level) bool {
+	return h.next.Enabled(ctx, l)
+}
+
+func (h *sqliteLogHandler) Handle(ctx context.Context, r slog.Record) error {
+	err := h.next.Handle(ctx, r)
+	fields := map[string]any{}
+	for _, a := range h.attrs {
+		addAttrField(fields, h.group, a)
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		addAttrField(fields, h.group, a)
+		return true
+	})
+	raw, mErr := json.Marshal(fields)
+	if mErr != nil {
+		raw = []byte("{}")
+	}
+	// Fail-open: never block or recurse if SQLite fails during logging.
+	_ = h.store.RecordLog(r.Level.String(), r.Message, string(raw), r.Time)
+	return err
+}
+
+func (h *sqliteLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	if len(attrs) == 0 {
+		return h
+	}
+	return &sqliteLogHandler{
+		next:  h.next.WithAttrs(attrs),
+		store: h.store,
+		attrs: append(append([]slog.Attr(nil), h.attrs...), attrs...),
+		group: h.group,
+	}
+}
+
+func (h *sqliteLogHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	return &sqliteLogHandler{
+		next:  h.next.WithGroup(name),
+		store: h.store,
+		attrs: h.attrs,
+		group: h.group + name + ".",
+	}
+}
+
+func addAttrField(dst map[string]any, group string, a slog.Attr) {
+	if a.Equal(slog.Attr{}) {
+		return
+	}
+	dst[group+a.Key] = fmt.Sprint(a.Value.Any())
 }
