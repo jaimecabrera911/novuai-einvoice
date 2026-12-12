@@ -33,12 +33,13 @@ type Execution struct {
 type Config struct {
 	Execution Execution `json:"execution"`
 
-	WatchDirectory     string `json:"watch_directory"`
-	ProcessedDirectory string `json:"processed_directory"`
-	ErrorDirectory     string `json:"error_directory"`
-	PDFOutputDirectory string `json:"pdf_output_directory"`
-	LogsDirectory      string `json:"logs_directory"`
-	DatabasePath       string `json:"database_path"`
+	WatchDirectory       string `json:"watch_directory"`
+	ProcessedDirectory   string `json:"processed_directory"`
+	ErrorDirectory       string `json:"error_directory"`
+	PDFOutputDirectory   string `json:"pdf_output_directory"`
+	LogsDirectory        string `json:"logs_directory"`
+	AttachmentsDirectory string `json:"attachments_directory"`
+	DatabasePath         string `json:"database_path"`
 
 	AuthURL      string `json:"auth_url"`
 	Policy       string `json:"policy"`
@@ -50,6 +51,7 @@ type Config struct {
 	Scope        string `json:"scope"`
 
 	EmissionBaseURL string `json:"emission_base_url"`
+	AttachmentsURL  string `json:"attachments_url"`
 	NIT             int64  `json:"nit"`
 	Configuracion   string `json:"configuracion"`
 	TimeoutSeconds  int    `json:"timeout_seconds"`
@@ -79,6 +81,7 @@ const (
 	defaultMaxRetries     = 3
 	defaultGrantType      = "client_credentials"
 	defaultConfiguracion  = "default"
+	defaultAttachmentsDir = "./adjuntos"
 	minTimeoutSeconds     = 1
 	maxTimeoutSeconds     = 300
 	maxRetriesLimit       = 10
@@ -97,7 +100,7 @@ func (c *Config) PDFWait() time.Duration {
 	return time.Duration(*c.PDFWaitSeconds) * time.Second
 }
 
-// Directories returns the five output/input directories in validation order.
+// Directories returns the configured input/output directories in validation order.
 func (c *Config) Directories() []string {
 	return []string{
 		c.WatchDirectory,
@@ -105,7 +108,26 @@ func (c *Config) Directories() []string {
 		c.ErrorDirectory,
 		c.PDFOutputDirectory,
 		c.LogsDirectory,
+		c.AttachmentsDirectory,
 	}
+}
+
+// ResolvedAttachmentsURL returns attachments_url if set, or derives it from
+// emission_base_url by replacing /envieDocumento with /cargueAdjuntos.
+func (c *Config) ResolvedAttachmentsURL() string {
+	if strings.TrimSpace(c.AttachmentsURL) != "" {
+		return strings.TrimSpace(c.AttachmentsURL)
+	}
+	u, err := url.Parse(c.EmissionBaseURL)
+	if err != nil {
+		return ""
+	}
+	if strings.HasSuffix(u.Path, "/envieDocumento") {
+		u.Path = strings.TrimSuffix(u.Path, "/envieDocumento") + "/cargueAdjuntos"
+	} else {
+		u.Path = strings.TrimRight(u.Path, "/") + "/cargueAdjuntos"
+	}
+	return u.String()
 }
 
 // Load reads, decodes (strict), applies env overrides and defaults, validates
@@ -181,6 +203,9 @@ func (c *Config) applyDefaults() {
 	if c.MaxRetries == 0 {
 		c.MaxRetries = defaultMaxRetries
 	}
+	if strings.TrimSpace(c.AttachmentsDirectory) == "" {
+		c.AttachmentsDirectory = defaultAttachmentsDir
+	}
 }
 
 // Validate reports every configuration problem at once.
@@ -222,6 +247,11 @@ func (c *Config) Validate() error {
 	}
 	if err := checkURL(c.EmissionBaseURL); err != nil {
 		add("emission_base_url: %v", err)
+	}
+	if strings.TrimSpace(c.AttachmentsURL) != "" {
+		if err := checkURL(c.AttachmentsURL); err != nil {
+			add("attachments_url: %v", err)
+		}
 	}
 	if c.NIT <= 0 {
 		add("nit debe ser un entero positivo (actual: %d)", c.NIT)
@@ -273,6 +303,7 @@ func (c *Config) resolvePaths() {
 	c.ErrorDirectory = resolve(c.ErrorDirectory)
 	c.PDFOutputDirectory = resolve(c.PDFOutputDirectory)
 	c.LogsDirectory = resolve(c.LogsDirectory)
+	c.AttachmentsDirectory = resolve(c.AttachmentsDirectory)
 	if strings.TrimSpace(c.DatabasePath) == "" {
 		c.DatabasePath = filepath.Join(c.LogsDirectory, "einvoice.db")
 	} else {

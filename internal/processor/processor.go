@@ -32,18 +32,20 @@ const (
 
 // Result is what the CLI reports and what decides the exit code.
 type Result struct {
-	File          string
-	Path          string
-	Status        Status
-	ID            string
-	CUFE          string
-	PDF           string
-	Detail        string
-	StatusMessage string // statusMessage del API cuando respondió 200
-	Warnings      []string
-	Left          bool // file stays in watch_directory (retry later)
-	AuthFailure   bool
-	Duration      time.Duration
+	File                string
+	Path                string
+	Status              Status
+	ID                  string
+	CUFE                string
+	TrackID             string
+	PDF                 string
+	AttachmentsUploaded bool
+	Detail              string
+	StatusMessage       string // statusMessage del API cuando respondió 200
+	Warnings            []string
+	Left                bool // file stays in watch_directory (retry later)
+	AuthFailure         bool
+	Duration            time.Duration
 }
 
 // Deps are the processor collaborators.
@@ -97,9 +99,28 @@ func New(d Deps) *Processor {
 	}
 }
 
+// ProcessOptions configures optional attachment handling for ProcessWithOptions.
+type ProcessOptions struct {
+	Attachments       []string
+	DeleteAttachments bool
+}
+
 // Process handles a single XML file. It never returns an error: every outcome
 // is a Result so the caller keeps processing the batch.
 func (p *Processor) Process(ctx context.Context, path string) Result {
+	return p.ProcessWithOptions(ctx, path, ProcessOptions{})
+}
+
+// ProcessWithAttachments handles a single XML file and, when attachments is
+// non-empty, validates <Adicionales><IncluirAdjuntos>, prepares the attachment
+// payload from attachments_directory and uploads it to cargueAdjuntos.
+func (p *Processor) ProcessWithAttachments(ctx context.Context, path string, attachments []string) Result {
+	return p.ProcessWithOptions(ctx, path, ProcessOptions{Attachments: attachments})
+}
+
+// ProcessWithOptions handles a single XML file with attachment and cleanup options.
+func (p *Processor) ProcessWithOptions(ctx context.Context, path string, opts ProcessOptions) Result {
+	attachments := opts.Attachments
 	started := time.Now()
 	res := &Result{File: filepath.Base(path), Path: path}
 	finish := func() Result {
@@ -134,9 +155,34 @@ func (p *Processor) Process(ctx context.Context, path string) Result {
 	}
 	sum := hash(data)
 
+	var att attachmentPayload
+	if len(attachments) > 0 {
+		ok, err := HasIncludeAttachments(data)
+		if err != nil {
+			p.recordFailure(path, sum, failureArtifact{
+				Kind: "malformed_xml",
+				File: res.File,
+				Hash: sum,
+				When: p.now(),
+				Err:  err.Error(),
+			}, "_error.json")
+			res.Status = StatusFailed
+			res.Detail = err.Error()
+			p.moveToError(path, res)
+			return finish()
+		}
+		if !ok {
+			return failLeft("el XML no contiene <Adicionales><IncluirAdjuntos>true</IncluirAdjuntos></Adicionales>")
+		}
+		att, err = PrepareAttachments(p.cfg.AttachmentsDirectory, attachments)
+		if err != nil {
+			return failLeft("adjuntos: %v", err)
+		}
+	}
+
 	if p.led != nil {
 		if entry, ok := p.led.Get(sum); ok && entry.State == ledger.StateAuthorized {
-			return p.replay(ctx, path, entry, res, finish)
+			return p.replay(ctx, path, entry, att, opts.DeleteAttachments, res, finish)
 		}
 	}
 
@@ -176,19 +222,23 @@ func (p *Processor) Process(ctx context.Context, path string) Result {
 
 	res.ID = em.ID
 	res.CUFE = em.CUFE
+	res.TrackID = em.TrackID
 	res.StatusMessage = em.StatusMessage
 	res.Status = StatusProcessed
 
 	if p.led != nil {
 		if err := p.led.Append(ledger.Entry{
 			SHA256: sum, State: ledger.StateAuthorized, File: res.File,
-			ID: em.ID, CUFE: em.CUFE, URLPDF: em.URLPDF, StatusMessage: em.StatusMessage,
+			ID: em.ID, CUFE: em.CUFE, TrackID: em.TrackID, URLPDF: em.URLPDF, StatusMessage: em.StatusMessage,
 		}); err != nil {
 			res.Warnings = append(res.Warnings, "ledger no actualizado: "+err.Error())
 		}
 	}
 	if _, err := p.writeJSON(p.cfg.LogsDirectory, artifactName(em.ID)+"_response.json", em.Raw); err != nil {
 		res.Warnings = append(res.Warnings, "respuesta JSON no guardada: "+err.Error())
+	}
+	if len(att.data) > 0 {
+		p.uploadAttachments(ctx, res, em.ID, em.TrackID, att, opts.DeleteAttachments)
 	}
 	p.attachPDF(ctx, res, sum, em.ID, res.File, em.URLPDF)
 	p.saveInvoice(store.InvoiceRecord{
@@ -216,12 +266,20 @@ func (p *Processor) Process(ctx context.Context, path string) Result {
 }
 
 // replay completes a document that was already authorised (crash after emit).
-func (p *Processor) replay(ctx context.Context, path string, entry ledger.Entry, res *Result, finish func() Result) Result {
+func (p *Processor) replay(ctx context.Context, path string, entry ledger.Entry, att attachmentPayload, deleteOnSuccess bool, res *Result, finish func() Result) Result {
 	res.Status = StatusProcessed
 	res.ID = entry.ID
 	res.CUFE = entry.CUFE
+	res.TrackID = entry.TrackID
 	res.StatusMessage = entry.StatusMessage
 	res.Detail = "ya autorizado en el ledger: no se reenvió"
+	if len(att.data) > 0 {
+		if entry.TrackID != "" {
+			p.uploadAttachments(ctx, res, entry.ID, entry.TrackID, att, deleteOnSuccess)
+		} else {
+			res.Warnings = append(res.Warnings, "adjuntos no cargados: trackId no disponible en el ledger")
+		}
+	}
 	if entry.URLPDF != "" {
 		p.attachPDF(ctx, res, entry.SHA256, entry.ID, res.File, entry.URLPDF)
 		if res.PDF != "" && p.store != nil {
@@ -521,11 +579,54 @@ func (p *Processor) ProcessAll(ctx context.Context) []Result {
 
 // Validate checks config directories + XML syntax without authenticating.
 func (p *Processor) Validate(path string) error {
+	return p.ValidateWithAttachments(path, nil)
+}
+
+// ValidateWithAttachments validates XML syntax and, when attachments is non-empty,
+// verifies <Adicionales><IncluirAdjuntos>true</IncluirAdjuntos></Adicionales> and
+// that all attachment files exist in attachments_directory.
+func (p *Processor) ValidateWithAttachments(path string, attachments []string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	return ParseFe(data)
+	if len(attachments) == 0 {
+		return ParseFe(data)
+	}
+	ok, err := HasIncludeAttachments(data)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("el XML no contiene <Adicionales><IncluirAdjuntos>true</IncluirAdjuntos></Adicionales>")
+	}
+	_, err = PrepareAttachments(p.cfg.AttachmentsDirectory, attachments)
+	return err
+}
+
+func (p *Processor) uploadAttachments(ctx context.Context, res *Result, id, trackID string, att attachmentPayload, deleteOnSuccess bool) {
+	uploadName := att.filename
+	if att.isZip {
+		uploadName = artifactName(id) + "_adjuntos.zip"
+	}
+	resp, err := p.client.UploadAttachments(ctx, trackID, uploadName, att.data, true)
+	if err != nil {
+		res.Warnings = append(res.Warnings, "adjuntos no cargados: "+err.Error())
+		p.log.Warn("cargue de adjuntos fallido", "id", id, "track_id", trackID, "error", err)
+		return
+	}
+	res.AttachmentsUploaded = true
+	if _, err := p.writeJSON(p.cfg.LogsDirectory, artifactName(id)+"_adjuntos_response.json", resp.Raw); err != nil {
+		res.Warnings = append(res.Warnings, "respuesta de adjuntos no guardada: "+err.Error())
+	}
+	if deleteOnSuccess {
+		for _, src := range att.sourcePaths {
+			if err := os.Remove(src); err != nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("no se pudo eliminar adjunto %s: %v", filepath.Base(src), err))
+			}
+		}
+	}
+	p.log.Info("adjuntos cargados", "id", id, "track_id", trackID, "archivo", uploadName)
 }
 
 type failureArtifact struct {

@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -61,15 +62,26 @@ type TokenSource interface {
 
 // Config is the emission endpoint configuration.
 type Config struct {
-	BaseURL       string
-	NIT           int64
-	Configuracion string
-	MaxRetries    int
-	Timeout       time.Duration
+	BaseURL        string
+	AttachmentsURL string
+	NIT            int64
+	Configuracion  string
+	MaxRetries     int
+	Timeout        time.Duration
 	// PDFWait is the total time budget for PDF download retries; 0 means a
 	// single attempt. PDFs appear in S3 seconds after the 200, so the budget is
 	// independent from MaxRetries (which governs the non-idempotent POST).
 	PDFWait time.Duration
+}
+
+// AttachmentResponse is the 200 OK contract of /cargueAdjuntos.
+type AttachmentResponse struct {
+	ReasonMessage string          `json:"reasonMessage"`
+	StatusMessage string          `json:"statusMessage"`
+	Reason        string          `json:"reason"`
+	Succeeded     bool            `json:"succeeded"`
+	Messages      []Message       `json:"messages"`
+	Raw           json.RawMessage `json:"-"`
 }
 
 // Client sends XML documents and downloads PDFs.
@@ -162,6 +174,9 @@ type AmbiguousError struct {
 
 func (e *AmbiguousError) Error() string {
 	if e.StatusCode != 0 {
+		if e.Cause != nil {
+			return fmt.Sprintf("resultado desconocido: HTTP %d: %v (no se reenvía)", e.StatusCode, e.Cause)
+		}
 		return fmt.Sprintf("resultado desconocido: HTTP %d (no se reenvía)", e.StatusCode)
 	}
 	return "resultado desconocido: " + errText(e.Cause) + " (no se reenvía)"
@@ -181,17 +196,45 @@ func (e *UnauthorizedError) Error() string { return "no autorizado (401): " + e.
 // Retry policy: only RetryableError consumes max_retries; a 401 refreshes the
 // token once; ambiguous outcomes are returned immediately for quarantine.
 func (c *Client) Emit(ctx context.Context, xmlBody []byte) (*Emission, error) {
+	var out *Emission
+	err := c.withRetry(ctx, func(token string) error {
+		em, err := c.emitOnce(ctx, xmlBody, token)
+		if err == nil {
+			out = em
+		}
+		return err
+	})
+	return out, err
+}
+
+// UploadAttachments posts a ZIP archive as multipart/form-data to cargueAdjuntos.
+func (c *Client) UploadAttachments(ctx context.Context, trackID, zipFilename string, zipData []byte, sendEmail bool) (*AttachmentResponse, error) {
+	if strings.TrimSpace(trackID) == "" {
+		return nil, &BusinessError{ReasonMessage: "trackId vacío para cargueAdjuntos"}
+	}
+	var out *AttachmentResponse
+	err := c.withRetry(ctx, func(token string) error {
+		resp, err := c.uploadAttachmentsOnce(ctx, trackID, zipFilename, zipData, sendEmail, token)
+		if err == nil {
+			out = resp
+		}
+		return err
+	})
+	return out, err
+}
+
+func (c *Client) withRetry(ctx context.Context, fn func(token string) error) error {
 	retriesLeft := c.cfg.MaxRetries
 	authRetry := true
 	attempt := 0
 	for {
 		token, err := c.tokens.Token(ctx)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		em, err := c.emitOnce(ctx, xmlBody, token)
+		err = fn(token)
 		if err == nil {
-			return em, nil
+			return nil
 		}
 		var ue *UnauthorizedError
 		if errors.As(err, &ue) {
@@ -200,12 +243,12 @@ func (c *Client) Emit(ctx context.Context, xmlBody []byte) (*Emission, error) {
 				c.tokens.Invalidate()
 				continue
 			}
-			return nil, err
+			return err
 		}
 		var re *RetryableError
 		if errors.As(err, &re) {
 			if retriesLeft <= 0 {
-				return nil, err
+				return err
 			}
 			retriesLeft--
 			wait := backoff(attempt)
@@ -214,11 +257,11 @@ func (c *Client) Emit(ctx context.Context, xmlBody []byte) (*Emission, error) {
 			}
 			attempt++
 			if serr := c.sleep(ctx, wait); serr != nil {
-				return nil, serr
+				return serr
 			}
 			continue
 		}
-		return nil, err
+		return err
 	}
 }
 
@@ -273,6 +316,124 @@ func (c *Client) emitOnce(ctx context.Context, xmlBody []byte, token string) (*E
 	default:
 		return nil, businessError(res.StatusCode, raw)
 	}
+}
+
+func (c *Client) uploadAttachmentsOnce(ctx context.Context, trackID, zipFilename string, zipData []byte, sendEmail bool, token string) (*AttachmentResponse, error) {
+	endpoint, err := c.attachmentsEndpoint()
+	if err != nil {
+		return nil, err
+	}
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	if err := mw.WriteField("trackId", trackID); err != nil {
+		return nil, &BusinessError{ReasonMessage: "construyendo trackId: " + err.Error()}
+	}
+	part, err := mw.CreateFormFile("file", zipFilename)
+	if err != nil {
+		return nil, &BusinessError{ReasonMessage: "construyendo archivo zip: " + err.Error()}
+	}
+	if _, err := part.Write(zipData); err != nil {
+		return nil, &BusinessError{ReasonMessage: "escribiendo archivo zip: " + err.Error()}
+	}
+	if err := mw.WriteField("enviarCorreo", strconv.FormatBool(sendEmail)); err != nil {
+		return nil, &BusinessError{ReasonMessage: "construyendo enviarCorreo: " + err.Error()}
+	}
+	if err := mw.Close(); err != nil {
+		return nil, &BusinessError{ReasonMessage: "cerrando multipart: " + err.Error()}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
+	if err != nil {
+		return nil, &BusinessError{StatusCode: 0, ReasonMessage: err.Error()}
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	connected := false
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected = true }}
+	res, err := c.hc.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	if err != nil {
+		if !connected {
+			return nil, &RetryableError{Cause: err}
+		}
+		return nil, &AmbiguousError{Cause: err}
+	}
+	defer res.Body.Close()
+
+	raw, readErr := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes))
+	switch {
+	case res.StatusCode == http.StatusOK || res.StatusCode == http.StatusNoContent:
+		if readErr != nil {
+			return nil, &AmbiguousError{StatusCode: res.StatusCode, Cause: readErr}
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			return &AttachmentResponse{
+				Succeeded:     true,
+				StatusMessage: fmt.Sprintf("HTTP %d", res.StatusCode),
+				Raw:           json.RawMessage(fmt.Sprintf(`{"http_status":%d}`, res.StatusCode)),
+			}, nil
+		}
+		if !json.Valid(trimmed) || trimmed[0] != '{' {
+			rawMsg := json.RawMessage(nil)
+			if json.Valid(trimmed) {
+				rawMsg = append(json.RawMessage(nil), raw...)
+			} else {
+				rawMsg, _ = json.Marshal(map[string]any{
+					"http_status": res.StatusCode,
+					"body":        string(trimmed),
+				})
+			}
+			return &AttachmentResponse{
+				Succeeded:     true,
+				StatusMessage: snippet(trimmed),
+				Raw:           rawMsg,
+			}, nil
+		}
+		var ar struct {
+			ReasonMessage string    `json:"reasonMessage"`
+			StatusMessage string    `json:"statusMessage"`
+			Reason        string    `json:"reason"`
+			Succeeded     *bool     `json:"succeeded"`
+			Messages      []Message `json:"messages"`
+		}
+		if err := json.Unmarshal(trimmed, &ar); err != nil {
+			return nil, &AmbiguousError{StatusCode: res.StatusCode, Cause: fmt.Errorf("respuesta 200 ilegible: %w", err)}
+		}
+		if ar.Succeeded != nil && !*ar.Succeeded {
+			return nil, businessError(res.StatusCode, raw)
+		}
+		return &AttachmentResponse{
+			ReasonMessage: ar.ReasonMessage,
+			StatusMessage: ar.StatusMessage,
+			Reason:        ar.Reason,
+			Succeeded:     true,
+			Messages:      ar.Messages,
+			Raw:           append(json.RawMessage(nil), raw...),
+		}, nil
+	case res.StatusCode == http.StatusUnauthorized:
+		return nil, &UnauthorizedError{Detail: snippet(raw)}
+	case res.StatusCode == http.StatusTooManyRequests:
+		return nil, &RetryableError{StatusCode: res.StatusCode, RetryAfter: parseRetryAfter(res.Header), Cause: fmt.Errorf("HTTP %d", res.StatusCode)}
+	case res.StatusCode == http.StatusBadGateway, res.StatusCode == http.StatusServiceUnavailable, res.StatusCode == http.StatusGatewayTimeout:
+		return nil, &RetryableError{StatusCode: res.StatusCode, Cause: fmt.Errorf("HTTP %d", res.StatusCode)}
+	case res.StatusCode >= 500:
+		return nil, &AmbiguousError{StatusCode: res.StatusCode, Cause: fmt.Errorf("HTTP %d", res.StatusCode)}
+	default:
+		return nil, businessError(res.StatusCode, raw)
+	}
+}
+
+func (c *Client) attachmentsEndpoint() (string, error) {
+	if strings.TrimSpace(c.cfg.AttachmentsURL) == "" {
+		return "", &BusinessError{ReasonMessage: "attachments_url no configurada"}
+	}
+	u, err := url.Parse(c.cfg.AttachmentsURL)
+	if err != nil {
+		return "", &BusinessError{ReasonMessage: "attachments_url inválida: " + err.Error()}
+	}
+	return u.String(), nil
 }
 
 // maxPDFAttempts caps the PDF retry loop so a long budget cannot turn into an

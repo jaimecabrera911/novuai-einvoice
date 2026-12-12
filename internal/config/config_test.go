@@ -197,3 +197,30 @@ func TestDatabasePathDefaultAndExplicit(t *testing.T) {
 		t.Fatalf("custom DatabasePath = %q, want %q", cfg.DatabasePath, wantCustom)
 	}
 }
+
+func TestAttachmentsConfigDefaultsAndDerivation(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validJSON))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	wantDir := filepath.Join(cfg.Dir, "adjuntos")
+	if cfg.AttachmentsDirectory != wantDir {
+		t.Fatalf("AttachmentsDirectory = %q, want %q", cfg.AttachmentsDirectory, wantDir)
+	}
+	wantURL := "https://api.example.com/api/v1/emision/cargueAdjuntos"
+	if got := cfg.ResolvedAttachmentsURL(); got != wantURL {
+		t.Fatalf("ResolvedAttachmentsURL = %q, want %q", got, wantURL)
+	}
+
+	custom := strings.Replace(validJSON, `"logs_directory": "./logs"`, `"logs_directory": "./logs", "attachments_directory": "./docs/adj", "attachments_url": "https://custom.example.com/upload"`, 1)
+	cfg, err = Load(writeConfig(t, custom))
+	if err != nil {
+		t.Fatalf("Load custom: %v", err)
+	}
+	if cfg.AttachmentsDirectory != filepath.Join(cfg.Dir, "docs", "adj") {
+		t.Fatalf("custom AttachmentsDirectory = %q", cfg.AttachmentsDirectory)
+	}
+	if cfg.ResolvedAttachmentsURL() != "https://custom.example.com/upload" {
+		t.Fatalf("custom AttachmentsURL = %q", cfg.ResolvedAttachmentsURL())
+	}
+}

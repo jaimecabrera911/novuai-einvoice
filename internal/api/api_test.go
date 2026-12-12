@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -448,5 +449,77 @@ func TestURLExpiry(t *testing.T) {
 	}
 	if _, expired := URLExpiry(fmt.Sprintf("https://x/y.pdf?Expires=%d", now.Add(-time.Second).Unix()), now); !expired {
 		t.Fatal("debe detectar la caducidad")
+	}
+}
+
+func TestUploadAttachmentsMultipartAndRetry(t *testing.T) {
+	var calls atomic.Int32
+	var gotTrackID, gotSendEmail, gotFileName string
+	var gotFileBytes []byte
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Fatalf("ParseMultipartForm: %v", err)
+		}
+		gotTrackID = r.FormValue("trackId")
+		gotSendEmail = r.FormValue("enviarCorreo")
+		f, hdr, err := r.FormFile("file")
+		if err != nil {
+			t.Fatalf("FormFile: %v", err)
+		}
+		defer f.Close()
+		gotFileName = hdr.Filename
+		gotFileBytes, _ = io.ReadAll(f)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"succeeded":true,"statusMessage":"Adjuntos cargados"}`))
+	}))
+	defer srv.Close()
+
+	tok := &fakeTokens{}
+	c := New(Config{
+		BaseURL:        srv.URL + "/emit",
+		AttachmentsURL: srv.URL + "/cargueAdjuntos",
+		MaxRetries:     0,
+		Timeout:        2 * time.Second,
+	}, tok)
+
+	resp, err := c.UploadAttachments(context.Background(), "track-123", "SETT100017_adjuntos.zip", []byte("PK-zip-data"), true)
+	if err != nil {
+		t.Fatalf("UploadAttachments: %v", err)
+	}
+	if !resp.Succeeded || resp.StatusMessage != "Adjuntos cargados" {
+		t.Fatalf("respuesta inesperada: %+v", resp)
+	}
+	if gotTrackID != "track-123" || gotSendEmail != "true" || gotFileName != "SETT100017_adjuntos.zip" || string(gotFileBytes) != "PK-zip-data" {
+		t.Fatalf("form recibido: trackId=%q enviarCorreo=%q file=%q bytes=%q", gotTrackID, gotSendEmail, gotFileName, gotFileBytes)
+	}
+	if tok.invalidations != 1 {
+		t.Fatalf("invalidations = %d, se esperaba 1 por 401", tok.invalidations)
+	}
+}
+
+func TestUploadAttachmentsEmpty200Succeeds(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := New(Config{
+		BaseURL:        srv.URL + "/emit",
+		AttachmentsURL: srv.URL + "/cargueAdjuntos",
+		Timeout:        2 * time.Second,
+	}, &fakeTokens{})
+
+	resp, err := c.UploadAttachments(context.Background(), "track-123", "adj.zip", []byte("PK"), true)
+	if err != nil {
+		t.Fatalf("UploadAttachments 200 vacío falló: %v", err)
+	}
+	if !resp.Succeeded {
+		t.Fatalf("se esperaba Succeeded=true, got %+v", resp)
 	}
 }

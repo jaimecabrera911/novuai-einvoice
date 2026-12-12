@@ -1,6 +1,7 @@
 package processor_test
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -616,5 +617,274 @@ func TestProcessorPersistsToSQLite(t *testing.T) {
 	_ = e.st.DB().QueryRow(`SELECT COUNT(*) FROM errors WHERE error_kind = 'business' AND file_name = 'f2.xml'`).Scan(&errCount)
 	if errCount != 1 {
 		t.Fatalf("expected 1 business error row, got %d", errCount)
+	}
+}
+
+func TestHasIncludeAttachments(t *testing.T) {
+	cases := []struct {
+		name string
+		xml  string
+		want bool
+	}{
+		{"True capitalized", `<Fe><Adicionales><IncluirAdjuntos>True</IncluirAdjuntos></Adicionales></Fe>`, true},
+		{"true lowercase", `<Fe><Adicionales><IncluirAdjuntos> true </IncluirAdjuntos></Adicionales></Fe>`, true},
+		{"false", `<Fe><Adicionales><IncluirAdjuntos>false</IncluirAdjuntos></Adicionales></Fe>`, false},
+		{"missing", `<Fe><Factura><ID>1</ID></Factura></Fe>`, false},
+	}
+	for _, tc := range cases {
+		got, err := processor.HasIncludeAttachments([]byte(tc.xml))
+		if err != nil {
+			t.Fatalf("%s: err=%v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestProcessWithAttachmentsValidationAndZipUpload(t *testing.T) {
+	base := t.TempDir()
+	adjDir := filepath.Join(base, "adjuntos")
+	if err := os.MkdirAll(adjDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(adjDir, "a.txt"), []byte("contenido-a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(adjDir, "b.txt"), []byte("contenido-b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var emitCalls, attachCalls atomic.Int32
+	var gotTrackID, gotFileName string
+	var gotFileBytes []byte
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"tok","token_type":"Bearer","expires_in":3600}`))
+	})
+	mux.HandleFunc("/emit", func(w http.ResponseWriter, _ *http.Request) {
+		emitCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"succeeded":true,"id":"SETT100017","trackId":"trk-999","cufe":"c1","statusMessage":"OK"}`))
+	})
+	mux.HandleFunc("/cargueAdjuntos", func(w http.ResponseWriter, r *http.Request) {
+		attachCalls.Add(1)
+		if err := r.ParseMultipartForm(4 << 20); err != nil {
+			t.Fatalf("ParseMultipartForm: %v", err)
+		}
+		gotTrackID = r.FormValue("trackId")
+		f, hdr, err := r.FormFile("file")
+		if err != nil {
+			t.Fatalf("FormFile: %v", err)
+		}
+		defer f.Close()
+		gotFileName = hdr.Filename
+		gotFileBytes, _ = io.ReadAll(f)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"succeeded":true,"statusMessage":"Adjunto recibido"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	dirs := map[string]string{
+		"in":        filepath.Join(base, "in"),
+		"processed": filepath.Join(base, "processed"),
+		"error":     filepath.Join(base, "error"),
+		"pdf":       filepath.Join(base, "pdf"),
+		"logs":      filepath.Join(base, "logs"),
+	}
+	for _, d := range dirs {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	cfg := &config.Config{
+		Execution:            config.Execution{Mode: config.ModeCommand},
+		WatchDirectory:       dirs["in"],
+		ProcessedDirectory:   dirs["processed"],
+		ErrorDirectory:       dirs["error"],
+		PDFOutputDirectory:   dirs["pdf"],
+		LogsDirectory:        dirs["logs"],
+		AttachmentsDirectory: adjDir,
+		AuthURL:              srv.URL + "/token",
+		Policy:               "p",
+		ClientID:             "cid",
+		ClientSecret:         "sec",
+		Scope:                "sc",
+		EmissionBaseURL:      srv.URL + "/emit",
+		AttachmentsURL:       srv.URL + "/cargueAdjuntos",
+		NIT:                  830052568,
+		Configuracion:        "default",
+		TimeoutSeconds:       5,
+	}
+	tokens := auth.New(auth.Config{
+		AuthURL: cfg.AuthURL, Policy: cfg.Policy, ClientID: cfg.ClientID,
+		ClientSecret: cfg.ClientSecret, Scope: cfg.Scope,
+	}, &http.Client{Timeout: 5 * time.Second}, nil)
+	client := api.New(api.Config{
+		BaseURL: cfg.EmissionBaseURL, AttachmentsURL: cfg.AttachmentsURL,
+		NIT: cfg.NIT, Configuracion: cfg.Configuracion, Timeout: 5 * time.Second,
+	}, tokens)
+	led, err := ledger.Open(filepath.Join(dirs["logs"], "ledger.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer led.Close()
+	proc := processor.New(processor.Deps{
+		Config: cfg, Client: client, Ledger: led,
+		Stability: 5 * time.Millisecond, StabilityTimeout: time.Second,
+	})
+
+	// 1) Sin <IncluirAdjuntos>True</IncluirAdjuntos> -> falla antes de llamar a Emit.
+	noFlagXML := filepath.Join(dirs["in"], "noflag.xml")
+	_ = os.WriteFile(noFlagXML, []byte(`<Fe><Factura><ID>1</ID></Factura></Fe>`), 0o644)
+	r1 := proc.ProcessWithAttachments(context.Background(), noFlagXML, []string{"a.txt"})
+	if r1.Status != processor.StatusFailed || !r1.Left || emitCalls.Load() != 0 {
+		t.Fatalf("se esperaba fallo previo sin emitir: %+v emitCalls=%d", r1, emitCalls.Load())
+	}
+
+	// 2) Adjunto inexistente -> falla antes de llamar a Emit.
+	okXML := filepath.Join(dirs["in"], "factura.xml")
+	_ = os.WriteFile(okXML, []byte(`<Fe><Adicionales><IncluirAdjuntos>True</IncluirAdjuntos></Adicionales></Fe>`), 0o644)
+	r2 := proc.ProcessWithAttachments(context.Background(), okXML, []string{"no-existe.pdf"})
+	if r2.Status != processor.StatusFailed || !r2.Left || emitCalls.Load() != 0 {
+		t.Fatalf("se esperaba fallo por adjunto faltante sin emitir: %+v emitCalls=%d", r2, emitCalls.Load())
+	}
+
+	// 3) Flujo exitoso con 2 archivos -> emite, comprime en ZIP y envía con trackId.
+	r3 := proc.ProcessWithAttachments(context.Background(), okXML, []string{"a.txt", "b.txt"})
+	if r3.Status != processor.StatusProcessed || !r3.AttachmentsUploaded {
+		t.Fatalf("flujo con adjuntos falló: %+v", r3)
+	}
+	if emitCalls.Load() != 1 || attachCalls.Load() != 1 || gotTrackID != "trk-999" || gotFileName != "SETT100017_adjuntos.zip" {
+		t.Fatalf("emit=%d attach=%d trackId=%q file=%q", emitCalls.Load(), attachCalls.Load(), gotTrackID, gotFileName)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(gotFileBytes), int64(len(gotFileBytes)))
+	if err != nil {
+		t.Fatalf("zip inválido: %v", err)
+	}
+	if len(zr.File) != 2 || zr.File[0].Name != "a.txt" || zr.File[1].Name != "b.txt" {
+		t.Fatalf("entradas zip inesperadas: %+v", zr.File)
+	}
+
+	// 4) Flujo exitoso con 1 solo archivo -> envía tal cual sin comprimir (via replay).
+	okXML2 := filepath.Join(dirs["in"], "factura_single.xml")
+	_ = os.WriteFile(okXML2, []byte(`<Fe><Adicionales><IncluirAdjuntos>True</IncluirAdjuntos></Adicionales></Fe>`), 0o644)
+	r4 := proc.ProcessWithAttachments(context.Background(), okXML2, []string{"a.txt"})
+	if r4.Status != processor.StatusProcessed || !r4.AttachmentsUploaded {
+		t.Fatalf("flujo con 1 adjunto falló: %+v", r4)
+	}
+	if gotFileName != "a.txt" || string(gotFileBytes) != "contenido-a" {
+		t.Fatalf("con 1 archivo debe enviarse tal cual: file=%q bytes=%q", gotFileName, gotFileBytes)
+	}
+}
+
+func TestDeleteAttachmentsOnlyOnSuccess(t *testing.T) {
+	base := t.TempDir()
+	adjDir := filepath.Join(base, "adjuntos")
+	dirs := map[string]string{
+		"in":        filepath.Join(base, "in"),
+		"processed": filepath.Join(base, "processed"),
+		"error":     filepath.Join(base, "error"),
+		"pdf":       filepath.Join(base, "pdf"),
+		"logs":      filepath.Join(base, "logs"),
+	}
+	for _, d := range dirs {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	_ = os.MkdirAll(adjDir, 0o755)
+
+	keepFile := filepath.Join(adjDir, "keep.pdf")
+	delFile := filepath.Join(adjDir, "del.pdf")
+	_ = os.WriteFile(keepFile, []byte("keep"), 0o644)
+	_ = os.WriteFile(delFile, []byte("del"), 0o644)
+
+	var failAttach atomic.Bool
+	failAttach.Store(true)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"tok","token_type":"Bearer","expires_in":3600}`))
+	})
+	mux.HandleFunc("/emit", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"succeeded":true,"id":"SETT100099","trackId":"trk-del","cufe":"c1","statusMessage":"OK"}`))
+	})
+	mux.HandleFunc("/cargueAdjuntos", func(w http.ResponseWriter, _ *http.Request) {
+		if failAttach.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"succeeded":false,"reasonMessage":"error de prueba"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cfg := &config.Config{
+		Execution:            config.Execution{Mode: config.ModeCommand},
+		WatchDirectory:       dirs["in"],
+		ProcessedDirectory:   dirs["processed"],
+		ErrorDirectory:       dirs["error"],
+		PDFOutputDirectory:   dirs["pdf"],
+		LogsDirectory:        dirs["logs"],
+		AttachmentsDirectory: adjDir,
+		AuthURL:              srv.URL + "/token",
+		Policy:               "p",
+		ClientID:             "cid",
+		ClientSecret:         "sec",
+		Scope:                "sc",
+		EmissionBaseURL:      srv.URL + "/emit",
+		AttachmentsURL:       srv.URL + "/cargueAdjuntos",
+		NIT:                  830052568,
+		Configuracion:        "default",
+		TimeoutSeconds:       5,
+	}
+	tokens := auth.New(auth.Config{
+		AuthURL: cfg.AuthURL, Policy: cfg.Policy, ClientID: cfg.ClientID,
+		ClientSecret: cfg.ClientSecret, Scope: cfg.Scope,
+	}, &http.Client{Timeout: 5 * time.Second}, nil)
+	client := api.New(api.Config{
+		BaseURL: cfg.EmissionBaseURL, AttachmentsURL: cfg.AttachmentsURL,
+		NIT: cfg.NIT, Configuracion: cfg.Configuracion, Timeout: 5 * time.Second,
+	}, tokens)
+	led, err := ledger.Open(filepath.Join(dirs["logs"], "ledger.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer led.Close()
+	proc := processor.New(processor.Deps{
+		Config: cfg, Client: client, Ledger: led,
+		Stability: 5 * time.Millisecond, StabilityTimeout: time.Second,
+	})
+
+	// 1) Falla el cargue -> NO debe eliminar keep.pdf.
+	xml1 := filepath.Join(dirs["in"], "f1.xml")
+	_ = os.WriteFile(xml1, []byte(`<Fe><Adicionales><IncluirAdjuntos>True</IncluirAdjuntos></Adicionales><ID>1</ID></Fe>`), 0o644)
+	r1 := proc.ProcessWithOptions(context.Background(), xml1, processor.ProcessOptions{
+		Attachments:       []string{"keep.pdf"},
+		DeleteAttachments: true,
+	})
+	if r1.AttachmentsUploaded {
+		t.Fatal("no debía marcar AttachmentsUploaded")
+	}
+	if _, err := os.Stat(keepFile); err != nil {
+		t.Fatalf("keep.pdf no debió eliminarse cuando falló el envío: %v", err)
+	}
+
+	// 2) Cargue exitoso -> SÍ debe eliminar del.pdf.
+	failAttach.Store(false)
+	xml2 := filepath.Join(dirs["in"], "f2.xml")
+	_ = os.WriteFile(xml2, []byte(`<Fe><Adicionales><IncluirAdjuntos>True</IncluirAdjuntos></Adicionales><ID>2</ID></Fe>`), 0o644)
+	r2 := proc.ProcessWithOptions(context.Background(), xml2, processor.ProcessOptions{
+		Attachments:       []string{"del.pdf"},
+		DeleteAttachments: true,
+	})
+	if !r2.AttachmentsUploaded {
+		t.Fatalf("se esperaba AttachmentsUploaded=true: %+v", r2)
+	}
+	if _, err := os.Stat(delFile); !os.IsNotExist(err) {
+		t.Fatalf("del.pdf debió eliminarse tras envío exitoso, err=%v", err)
 	}
 }

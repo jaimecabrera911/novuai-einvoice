@@ -92,6 +92,9 @@ func (c *console) result(r processor.Result) {
 	if r.PDF != "" {
 		b.WriteString("  " + c.st.dim("pdf=") + r.PDF)
 	}
+	if r.AttachmentsUploaded {
+		b.WriteString("  " + c.st.dim("adjuntos=") + c.st.green("OK"))
+	}
 	if r.Detail != "" {
 		b.WriteString("  " + c.st.dim("("+r.Detail+")"))
 	}

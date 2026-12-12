@@ -28,12 +28,13 @@ const (
 
 // Entry is one ledger line.
 type Entry struct {
-	SHA256 string `json:"sha256"`
-	State  State  `json:"state"`
-	File   string `json:"file"`
-	ID     string `json:"id,omitempty"`
-	CUFE   string `json:"cufe,omitempty"`
-	URLPDF string `json:"url_pdf,omitempty"`
+	SHA256  string `json:"sha256"`
+	State   State  `json:"state"`
+	File    string `json:"file"`
+	ID      string `json:"id,omitempty"`
+	CUFE    string `json:"cufe,omitempty"`
+	TrackID string `json:"track_id,omitempty"`
+	URLPDF  string `json:"url_pdf,omitempty"`
 	// StatusMessage is the API's 200 statusMessage, kept so a replay can show
 	// what the issuer said without calling it again.
 	StatusMessage string    `json:"status_message,omitempty"`

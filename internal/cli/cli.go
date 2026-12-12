@@ -41,8 +41,9 @@ Uso:
 
 Comandos:
   start                     Arranca según execution.mode (--mode lo sobreescribe)
-  process --file <xml>      Envía un archivo y termina
-  process --all             Procesa todos los XML de watch_directory y termina
+  process --file <xml>         Envía un archivo y termina (-f)
+  process -f <xml> -a "..." [-d] Envía XML y adjuntos (-d los elimina si se envían)
+  process --all                Procesa todos los XML de watch_directory y termina
   process --all --dry-run   Valida configuración y XML; no autentica ni envía
   list                      Muestra los XML pendientes y cuál enviar (--names)
   pdf --pending             Descarga los PDFs que faltan según el ledger (--id <ID>)
@@ -124,12 +125,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		Scope:        cfg.Scope,
 	}, &http.Client{Timeout: cfg.Timeout()}, nil)
 	client := api.New(api.Config{
-		BaseURL:       cfg.EmissionBaseURL,
-		NIT:           cfg.NIT,
-		Configuracion: cfg.Configuracion,
-		MaxRetries:    cfg.MaxRetries,
-		Timeout:       cfg.Timeout(),
-		PDFWait:       cfg.PDFWait(),
+		BaseURL:        cfg.EmissionBaseURL,
+		AttachmentsURL: cfg.ResolvedAttachmentsURL(),
+		NIT:            cfg.NIT,
+		Configuracion:  cfg.Configuracion,
+		MaxRetries:     cfg.MaxRetries,
+		Timeout:        cfg.Timeout(),
+		PDFWait:        cfg.PDFWait(),
 	}, tokens)
 	proc := processor.New(processor.Deps{
 		Config: cfg,
@@ -199,7 +201,14 @@ func runStart(ctx context.Context, cfg *config.Config, proc *processor.Processor
 func runProcess(ctx context.Context, cfg *config.Config, proc *processor.Processor, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("process", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	file := fs.String("file", "", "XML a enviar (nombre en watch_directory o ruta)")
+	var file, adjRaw string
+	var deleteAdj bool
+	fs.StringVar(&file, "file", "", "XML a enviar (nombre en watch_directory o ruta)")
+	fs.StringVar(&file, "f", "", "alias de --file")
+	fs.StringVar(&adjRaw, "adjuntos", "", "lista de adjuntos separados por coma (en attachments_directory)")
+	fs.StringVar(&adjRaw, "a", "", "alias de --adjuntos")
+	fs.BoolVar(&deleteAdj, "d", false, "eliminar adjuntos tras envío exitoso")
+	fs.BoolVar(&deleteAdj, "eliminar-adjuntos", false, "alias de -d")
 	all := fs.Bool("all", false, "procesar todos los XML presentes")
 	dry := fs.Bool("dry-run", false, "validar sin autenticar ni enviar")
 	if err := fs.Parse(args); err != nil {
@@ -209,24 +218,40 @@ func runProcess(ctx context.Context, cfg *config.Config, proc *processor.Process
 		fmt.Fprintf(stderr, "ERROR: argumento inesperado %q\n", fs.Arg(0))
 		return ExitUsage
 	}
-	if *file != "" && *all {
+	if file != "" && *all {
 		fmt.Fprintln(stderr, "ERROR: --file y --all son excluyentes")
 		return ExitUsage
 	}
-	if *file == "" && !*all {
+	if file == "" && !*all {
 		fmt.Fprintln(stderr, "ERROR: indique --file <xml> o --all")
 		return ExitUsage
 	}
-	if *dry {
-		return runDry(cfg, proc, *file, stdout, stderr)
+	attachments, err := processor.ParseAttachmentList(adjRaw)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return ExitUsage
 	}
-	if *file != "" {
-		path, err := proc.ResolveFile(*file)
+	if len(attachments) > 0 && *all {
+		fmt.Fprintln(stderr, "ERROR: -a/--adjuntos solo puede usarse con -f/--file")
+		return ExitUsage
+	}
+	if deleteAdj && len(attachments) == 0 {
+		fmt.Fprintln(stderr, "ERROR: -d requiere -a/--adjuntos")
+		return ExitUsage
+	}
+	if *dry {
+		return runDry(cfg, proc, file, attachments, stdout, stderr)
+	}
+	if file != "" {
+		path, err := proc.ResolveFile(file)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return ExitFailure
 		}
-		res := proc.Process(ctx, path)
+		res := proc.ProcessWithOptions(ctx, path, processor.ProcessOptions{
+			Attachments:       attachments,
+			DeleteAttachments: deleteAdj,
+		})
 		newConsole(stdout).result(res)
 		return exitFor(res)
 	}
@@ -239,7 +264,7 @@ func runProcess(ctx context.Context, cfg *config.Config, proc *processor.Process
 	return exitFor(results...)
 }
 
-func runDry(cfg *config.Config, proc *processor.Processor, file string, stdout, stderr io.Writer) int {
+func runDry(cfg *config.Config, proc *processor.Processor, file string, attachments []string, stdout, stderr io.Writer) int {
 	var paths []string
 	if file != "" {
 		path, err := proc.ResolveFile(file)
@@ -259,7 +284,7 @@ func runDry(cfg *config.Config, proc *processor.Processor, file string, stdout, 
 	con := newConsole(stdout)
 	invalid := 0
 	for _, path := range paths {
-		if err := proc.Validate(path); err != nil {
+		if err := proc.ValidateWithAttachments(path, attachments); err != nil {
 			con.dryRow(false, filepath.Base(path), err.Error())
 			invalid++
 			continue

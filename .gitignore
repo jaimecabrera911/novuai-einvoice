@@ -9,6 +9,9 @@ in/*
 processed/*
 !processed/.gitkeep
 
+attachments/*
+!attachments/.gitkeep
+
 error/*
 !error/.gitkeep
 

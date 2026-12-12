@@ -281,3 +281,33 @@ func TestInstallCreatesConfigDirsLedgerAndDB(t *testing.T) {
 		t.Fatal("install sobrescribió config.json existente")
 	}
 }
+
+func TestProcessShortFlagsAndAttachmentsDryRun(t *testing.T) {
+	cfgPath := testConfig(t)
+	base := filepath.Dir(cfgPath)
+	inDir := filepath.Join(base, "in")
+	adjDir := filepath.Join(base, "adjuntos")
+	_ = os.MkdirAll(inDir, 0o755)
+	_ = os.MkdirAll(adjDir, 0o755)
+	_ = os.WriteFile(filepath.Join(adjDir, "anexo1.pdf"), []byte("pdf1"), 0o644)
+	_ = os.WriteFile(filepath.Join(inDir, "f1.xml"), []byte(`<Fe><Adicionales><IncluirAdjuntos>True</IncluirAdjuntos></Adicionales></Fe>`), 0o644)
+
+	var out, errb bytes.Buffer
+	if code := Run([]string{"--config", cfgPath, "process", "-f", "f1.xml", "-a", "anexo1.pdf", "--dry-run"}, &out, &errb); code != ExitOK {
+		t.Fatalf("dry-run con -f y -a code=%d stderr=%s out=%s", code, errb.String(), out.String())
+	}
+
+	// -a con --all debe fallar con ExitUsage.
+	out.Reset()
+	errb.Reset()
+	if code := Run([]string{"--config", cfgPath, "process", "--all", "-a", "anexo1.pdf"}, &out, &errb); code != ExitUsage {
+		t.Fatalf("-a con --all code=%d, se esperaba %d", code, ExitUsage)
+	}
+
+	// -d sin -a debe fallar con ExitUsage.
+	out.Reset()
+	errb.Reset()
+	if code := Run([]string{"--config", cfgPath, "process", "-f", "f1.xml", "-d"}, &out, &errb); code != ExitUsage {
+		t.Fatalf("-d sin -a code=%d, se esperaba %d", code, ExitUsage)
+	}
+}
