@@ -167,6 +167,12 @@ cp config.example.json config.json   # fill client_id/client_secret or use NOVU_
   (`pad()` then `st.paint`) or ANSI bytes break column alignment. Tests assert
   bytes with `con.st.enabled = true`; never assert raw ANSI through a buffer
   without forcing it.
+- **Progress spinner** (`internal/cli/progress.go`): the processor reports
+  `processor.Step`s through the optional `Deps.Progress`; the CLI turns them
+  into one live line with plain-language labels. It exists only on a real TTY
+  (nil `*spinner` is a no-op), draws nothing for operations under 100 ms, and
+  every print must come after `spin.halt()`. `StepDone` is emitted by
+  `finish()`, so every return path of `Process` clears the line.
 - **Logging:** `log/slog` via `colorHandler` (one line: `HH:MM:SS LEVEL msg k=v`)
   to stderr for diagnostics;
   operator-facing results to stdout via `cli.printResult`/`printSummary`.

@@ -81,7 +81,7 @@ const (
 	defaultMaxRetries     = 3
 	defaultGrantType      = "client_credentials"
 	defaultConfiguracion  = "default"
-	defaultAttachmentsDir = "./adjuntos"
+	defaultAttachmentsDir = "./attachments"
 	minTimeoutSeconds     = 1
 	maxTimeoutSeconds     = 300
 	maxRetriesLimit       = 10

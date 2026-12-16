@@ -203,7 +203,7 @@ func TestAttachmentsConfigDefaultsAndDerivation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	wantDir := filepath.Join(cfg.Dir, "adjuntos")
+	wantDir := filepath.Join(cfg.Dir, "attachments")
 	if cfg.AttachmentsDirectory != wantDir {
 		t.Fatalf("AttachmentsDirectory = %q, want %q", cfg.AttachmentsDirectory, wantDir)
 	}

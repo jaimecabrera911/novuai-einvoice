@@ -163,3 +163,49 @@ func TestDecorationDisabledByNoColor(t *testing.T) {
 		t.Fatal("NO_COLOR debe desactivar el decorado")
 	}
 }
+
+func TestSpinnerDrawsStepAndClearsAtDone(t *testing.T) {
+	var buf bytes.Buffer
+	s := &spinner{w: &buf, st: &styler{enabled: true}}
+	s.progress("factura01.xml", processor.StepSend)
+	time.Sleep(3 * spinnerTick)
+	s.progress("factura01.xml", processor.StepDone)
+	got := buf.String()
+	if !strings.Contains(got, "Enviando la factura y esperando la autorización") || !strings.Contains(got, "factura01.xml") {
+		t.Fatalf("falta el paso o el archivo: %q", got)
+	}
+	if !strings.HasSuffix(got, clearLine) {
+		t.Fatalf("StepDone debe borrar la línea: %q", got)
+	}
+	if newSpinner(&bytes.Buffer{}) != nil {
+		t.Fatal("sin terminal no debe haber spinner")
+	}
+
+	// Una operación más corta que el primer tick no deja rastro.
+	buf.Reset()
+	s.status("Buscando facturas pendientes")
+	s.halt()
+	if buf.Len() != 0 {
+		t.Fatalf("una operación rápida no debe dibujar nada: %q", buf.String())
+	}
+
+	// Un spinner nil (sin terminal) no hace nada y no falla.
+	var none *spinner
+	none.status("x")
+	none.halt()
+	if none.hook() != nil {
+		t.Fatal("sin terminal el processor no debe recibir callback")
+	}
+}
+
+func TestElapsed(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		7 * time.Second:             "7s",
+		185 * time.Second:           "3m05s",
+		2*time.Hour + 4*time.Minute: "2h04m",
+	} {
+		if got := elapsed(d); got != want {
+			t.Errorf("elapsed(%v) = %q, se esperaba %q", d, got, want)
+		}
+	}
+}

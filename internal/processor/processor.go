@@ -48,6 +48,23 @@ type Result struct {
 	Duration            time.Duration
 }
 
+// Step names an internal stage of Process. It is reported through
+// Deps.Progress so a trigger can show the operator what is happening; it never
+// changes an outcome. StepDone closes the sequence for one file.
+type Step string
+
+const (
+	StepCheck       Step = "check"       // waiting for a stable file and reading it
+	StepValidate    Step = "validate"    // XML and attachment checks
+	StepReplay      Step = "replay"      // already authorised: completing without POST
+	StepSend        Step = "send"        // authentication + emission POST
+	StepRecord      Step = "record"      // ledger + response artifact
+	StepAttachments Step = "attachments" // cargueAdjuntos upload
+	StepPDF         Step = "pdf"         // comprobante download
+	StepArchive     Step = "archive"     // moving the XML to processed/ or error/
+	StepDone        Step = "done"        // Process is about to return
+)
+
 // Deps are the processor collaborators.
 type Deps struct {
 	Config *config.Config
@@ -59,6 +76,8 @@ type Deps struct {
 	// Stability is the quiet window used to consider a file fully written.
 	Stability        time.Duration
 	StabilityTimeout time.Duration
+	// Progress, when set, is called synchronously at every Step. Optional.
+	Progress func(file string, step Step)
 }
 
 // Processor implements the dual-mode engine.
@@ -71,6 +90,7 @@ type Processor struct {
 	now              func() time.Time
 	stability        time.Duration
 	stabilityTimeout time.Duration
+	onProgress       func(file string, step Step)
 }
 
 // New builds a Processor.
@@ -96,6 +116,13 @@ func New(d Deps) *Processor {
 		now:              d.Now,
 		stability:        d.Stability,
 		stabilityTimeout: d.StabilityTimeout,
+		onProgress:       d.Progress,
+	}
+}
+
+func (p *Processor) progress(file string, step Step) {
+	if p.onProgress != nil {
+		p.onProgress(file, step)
 	}
 }
 
@@ -125,8 +152,10 @@ func (p *Processor) ProcessWithOptions(ctx context.Context, path string, opts Pr
 	res := &Result{File: filepath.Base(path), Path: path}
 	finish := func() Result {
 		res.Duration = time.Since(started)
+		p.progress(res.File, StepDone)
 		return *res
 	}
+	p.progress(res.File, StepCheck)
 	failLeft := func(format string, args ...any) Result {
 		res.Status = StatusFailed
 		res.Detail = fmt.Sprintf(format, args...)
@@ -154,6 +183,7 @@ func (p *Processor) ProcessWithOptions(ctx context.Context, path string, opts Pr
 		return failLeft("lectura: %v", err)
 	}
 	sum := hash(data)
+	p.progress(res.File, StepValidate)
 
 	var att attachmentPayload
 	if len(attachments) > 0 {
@@ -176,6 +206,15 @@ func (p *Processor) ProcessWithOptions(ctx context.Context, path string, opts Pr
 		}
 		att, err = PrepareAttachments(p.cfg.AttachmentsDirectory, attachments)
 		if err != nil {
+			p.saveError(store.ErrorRecord{
+				SHA256:    sum,
+				FileName:  res.File,
+				ErrorKind: "attachments",
+				Message:   err.Error(),
+				Timestamp: p.now(),
+			})
+			p.log.Error("adjuntos no disponibles; el XML queda en espera",
+				"archivo", res.File, "detalle", err.Error())
 			return failLeft("adjuntos: %v", err)
 		}
 	}
@@ -215,6 +254,7 @@ func (p *Processor) ProcessWithOptions(ctx context.Context, path string, opts Pr
 		return finish()
 	}
 
+	p.progress(res.File, StepSend)
 	em, err := p.client.Emit(ctx, data)
 	if err != nil {
 		return p.handleEmitError(ctx, path, sum, res, finish, err)
@@ -225,6 +265,7 @@ func (p *Processor) ProcessWithOptions(ctx context.Context, path string, opts Pr
 	res.TrackID = em.TrackID
 	res.StatusMessage = em.StatusMessage
 	res.Status = StatusProcessed
+	p.progress(res.File, StepRecord)
 
 	if p.led != nil {
 		if err := p.led.Append(ledger.Entry{
@@ -257,6 +298,7 @@ func (p *Processor) ProcessWithOptions(ctx context.Context, path string, opts Pr
 	})
 
 	// The XML moves last: if this fails, the ledger stops a second POST.
+	p.progress(res.File, StepArchive)
 	if _, err := fsx.Move(path, p.cfg.ProcessedDirectory); err != nil {
 		res.Warnings = append(res.Warnings, "XML no movido a processed (el ledger evita reenvíos): "+err.Error())
 	}
@@ -273,6 +315,7 @@ func (p *Processor) replay(ctx context.Context, path string, entry ledger.Entry,
 	res.TrackID = entry.TrackID
 	res.StatusMessage = entry.StatusMessage
 	res.Detail = "ya autorizado en el ledger: no se reenvió"
+	p.progress(res.File, StepReplay)
 	if len(att.data) > 0 {
 		if entry.TrackID != "" {
 			p.uploadAttachments(ctx, res, entry.ID, entry.TrackID, att, deleteOnSuccess)
@@ -288,6 +331,7 @@ func (p *Processor) replay(ctx context.Context, path string, entry ledger.Entry,
 			}
 		}
 	}
+	p.progress(res.File, StepArchive)
 	if _, err := fsx.Move(path, p.cfg.ProcessedDirectory); err != nil {
 		res.Detail += "; XML no movido: " + err.Error()
 	}
@@ -477,6 +521,7 @@ func (p *Processor) attachPDF(ctx context.Context, res *Result, sum, id, origina
 		res.Warnings = append(res.Warnings, "la respuesta no incluyó urlPdf")
 		return
 	}
+	p.progress(original, StepPDF)
 	name := pdfName(id, original)
 	// Un replay (o un XML que vuelve) no debe duplicar el comprobante: los
 	// PDF se escriben vía rename, así que un archivo existente está completo.
@@ -533,6 +578,7 @@ func (p *Processor) saveError(rec store.ErrorRecord) {
 }
 
 func (p *Processor) moveToError(path string, res *Result) {
+	p.progress(res.File, StepArchive)
 	dst, err := fsx.Move(path, p.cfg.ErrorDirectory)
 	if err != nil {
 		res.Left = true
@@ -563,16 +609,30 @@ func (p *Processor) ResolveFile(name string) (string, error) {
 
 // ProcessAll processes every XML currently in watch_directory, sequentially.
 func (p *Processor) ProcessAll(ctx context.Context) []Result {
+	return p.ProcessEach(ctx, nil)
+}
+
+// ProcessEach is ProcessAll that also hands every result to report (when
+// non-nil) as soon as it exists, so a trigger can show it live.
+func (p *Processor) ProcessEach(ctx context.Context, report func(Result)) []Result {
 	paths, err := fsx.ListXML(p.cfg.WatchDirectory)
 	if err != nil {
-		return []Result{{File: "*", Status: StatusFailed, Detail: err.Error(), Left: true}}
+		res := Result{File: "*", Status: StatusFailed, Detail: err.Error(), Left: true}
+		if report != nil {
+			report(res)
+		}
+		return []Result{res}
 	}
 	results := make([]Result, 0, len(paths))
 	for _, path := range paths {
 		if ctx.Err() != nil {
 			break
 		}
-		results = append(results, p.Process(ctx, path))
+		res := p.Process(ctx, path)
+		if report != nil {
+			report(res)
+		}
+		results = append(results, res)
 	}
 	return results
 }
@@ -605,6 +665,7 @@ func (p *Processor) ValidateWithAttachments(path string, attachments []string) e
 }
 
 func (p *Processor) uploadAttachments(ctx context.Context, res *Result, id, trackID string, att attachmentPayload, deleteOnSuccess bool) {
+	p.progress(res.File, StepAttachments)
 	uploadName := att.filename
 	if att.isZip {
 		uploadName = artifactName(id) + "_adjuntos.zip"

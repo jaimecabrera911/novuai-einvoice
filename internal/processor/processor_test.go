@@ -36,9 +36,10 @@ type env struct {
 }
 
 type opts struct {
-	emit    http.HandlerFunc
-	pdf     http.HandlerFunc
-	timeout time.Duration
+	emit     http.HandlerFunc
+	pdf      http.HandlerFunc
+	timeout  time.Duration
+	progress func(string, processor.Step)
 }
 
 func newEnv(t *testing.T, o opts) *env {
@@ -125,6 +126,7 @@ func newEnv(t *testing.T, o opts) *env {
 		Log:              slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Stability:        5 * time.Millisecond,
 		StabilityTimeout: 2 * time.Second,
+		Progress:         o.progress,
 	})
 	return &env{cfg: cfg, proc: proc, led: led, st: st, emit: emits, dirs: dirs}
 }
@@ -203,6 +205,64 @@ func TestProcessSuccessThenLedgerReplay(t *testing.T) {
 			names = append(names, en.Name())
 		}
 		t.Fatalf("el replay duplicó el PDF: %v", names)
+	}
+}
+
+func TestProcessReportsStepsInOrder(t *testing.T) {
+	var steps []processor.Step
+	e := newEnv(t, opts{progress: func(file string, s processor.Step) {
+		if file != "factura01.xml" {
+			t.Errorf("paso %q reportado para %q", s, file)
+		}
+		steps = append(steps, s)
+	}})
+	join := func(ss []processor.Step) string {
+		out := make([]string, len(ss))
+		for i, s := range ss {
+			out[i] = string(s)
+		}
+		return strings.Join(out, ",")
+	}
+
+	e.proc.Process(context.Background(), e.write(t, "factura01.xml", feXML))
+	if got, want := join(steps), "check,validate,send,record,pdf,archive,done"; got != want {
+		t.Fatalf("pasos = %s, se esperaba %s", got, want)
+	}
+
+	steps = nil
+	e.proc.Process(context.Background(), e.write(t, "factura01.xml", feXML))
+	if got, want := join(steps), "check,validate,replay,pdf,archive,done"; got != want {
+		t.Fatalf("pasos del replay = %s, se esperaba %s", got, want)
+	}
+
+	steps = nil
+	e.proc.Process(context.Background(), e.write(t, "factura01.xml", "<Fe><roto"))
+	if got, want := join(steps), "check,validate,archive,done"; got != want {
+		t.Fatalf("pasos del XML inválido = %s, se esperaba %s", got, want)
+	}
+}
+
+func TestProcessMissingAttachmentIsLoggedAndKeepsXML(t *testing.T) {
+	e := newEnv(t, opts{})
+	e.cfg.AttachmentsDirectory = t.TempDir()
+	path := e.write(t, "factura01.xml", `<Fe><Adicionales><IncluirAdjuntos>true</IncluirAdjuntos></Adicionales></Fe>`)
+
+	res := e.proc.ProcessWithAttachments(context.Background(), path, []string{"noexiste.pdf"})
+	if res.Status != processor.StatusFailed || !res.Left {
+		t.Fatalf("se esperaba fallo con el XML en espera: %+v", res)
+	}
+	if !exists(path) {
+		t.Fatal("el XML debe quedarse en watch_directory")
+	}
+	if got := e.emit.Load(); got != 0 {
+		t.Fatalf("emisiones = %d, no debía enviarse nada", got)
+	}
+	var msg string
+	if err := e.st.DB().QueryRow(`SELECT message FROM errors WHERE error_kind = 'attachments' AND file_name = 'factura01.xml'`).Scan(&msg); err != nil {
+		t.Fatalf("falta el error de adjuntos en SQLite: %v", err)
+	}
+	if !strings.Contains(msg, "noexiste.pdf") {
+		t.Fatalf("el mensaje debe nombrar el adjunto: %q", msg)
 	}
 }
 

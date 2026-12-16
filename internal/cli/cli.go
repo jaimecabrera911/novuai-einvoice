@@ -97,8 +97,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	spin := newSpinner(stdout)
+	spin.status("Preparando el sistema")
 	led, err := ledger.Open(filepath.Join(cfg.LogsDirectory, "ledger.jsonl"))
 	if err != nil {
+		spin.halt()
 		fmt.Fprintf(stderr, "ERROR abriendo el ledger: %v\n", err)
 		return ExitUsage
 	}
@@ -106,13 +109,16 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	st, err := store.Open(cfg.DatabasePath)
 	if err != nil {
+		spin.halt()
 		fmt.Fprintf(stderr, "ADVERTENCIA: no se pudo abrir SQLite (%s): %v\n", cfg.DatabasePath, err)
 	} else {
 		defer st.Close()
 		if err := st.BackfillLedger(led.All(), cfg.PDFOutputDirectory, processor.PDFName); err != nil {
+			spin.halt()
 			fmt.Fprintf(stderr, "ADVERTENCIA: backfill SQLite: %v\n", err)
 		}
 	}
+	spin.halt()
 	log := slog.New(newSQLiteLogHandler(newColorHandler(stderr, slog.LevelInfo), st))
 
 	tokens := auth.New(auth.Config{
@@ -134,11 +140,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		PDFWait:        cfg.PDFWait(),
 	}, tokens)
 	proc := processor.New(processor.Deps{
-		Config: cfg,
-		Client: client,
-		Ledger: led,
-		Store:  st,
-		Log:    log,
+		Config:   cfg,
+		Client:   client,
+		Ledger:   led,
+		Store:    st,
+		Log:      log,
+		Progress: spin.hook(),
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -147,31 +154,31 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "":
 		if cfg.Execution.Mode == config.ModeWatcher {
-			return runWatcher(ctx, cfg, proc, stdout, stderr, log)
+			return runWatcher(ctx, cfg, proc, spin, stdout, stderr, log)
 		}
 		fmt.Fprintln(stdout, "modo command: sesión interactiva (q o Ctrl+C para salir)")
-		return runInteractive(ctx, cfg, proc, os.Stdin, stdout, stderr, log)
+		return runInteractive(ctx, cfg, proc, spin, os.Stdin, stdout, stderr, log)
 	case "start":
-		return runStart(ctx, cfg, proc, rest, stdout, stderr, log)
+		return runStart(ctx, cfg, proc, spin, rest, stdout, stderr, log)
 	case "process":
-		return runProcess(ctx, cfg, proc, rest, stdout, stderr)
+		return runProcess(ctx, cfg, proc, spin, rest, stdout, stderr, log)
 	case "list":
-		return runList(cfg, proc, rest, stdout, stderr)
+		return runList(cfg, proc, spin, rest, stdout, stderr)
 	case "pdf":
-		return runPDF(ctx, proc, rest, stdout, stderr)
+		return runPDF(ctx, proc, spin, rest, stdout, stderr)
 	case "interactive":
 		if len(rest) > 0 {
 			fmt.Fprintf(stderr, "ERROR: interactive no acepta argumentos (%q)\n", rest[0])
 			return ExitUsage
 		}
-		return runInteractive(ctx, cfg, proc, os.Stdin, stdout, stderr, log)
+		return runInteractive(ctx, cfg, proc, spin, os.Stdin, stdout, stderr, log)
 	default:
 		fmt.Fprintf(stderr, "ERROR: comando desconocido %q\n\n%s", cmd, usage)
 		return ExitUsage
 	}
 }
 
-func runStart(ctx context.Context, cfg *config.Config, proc *processor.Processor, args []string, stdout, stderr io.Writer, log *slog.Logger) int {
+func runStart(ctx context.Context, cfg *config.Config, proc *processor.Processor, spin *spinner, args []string, stdout, stderr io.Writer, log *slog.Logger) int {
 	fs := flag.NewFlagSet("start", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	mode := fs.String("mode", "", "watcher|command")
@@ -188,17 +195,17 @@ func runStart(ctx context.Context, cfg *config.Config, proc *processor.Processor
 	}
 	switch m {
 	case config.ModeWatcher:
-		return runWatcher(ctx, cfg, proc, stdout, stderr, log)
+		return runWatcher(ctx, cfg, proc, spin, stdout, stderr, log)
 	case config.ModeCommand:
 		fmt.Fprintln(stdout, "modo command: sesión interactiva (q o Ctrl+C para salir)")
-		return runInteractive(ctx, cfg, proc, os.Stdin, stdout, stderr, log)
+		return runInteractive(ctx, cfg, proc, spin, os.Stdin, stdout, stderr, log)
 	default:
 		fmt.Fprintf(stderr, "ERROR: modo inválido %q (use watcher o command)\n", m)
 		return ExitUsage
 	}
 }
 
-func runProcess(ctx context.Context, cfg *config.Config, proc *processor.Processor, args []string, stdout, stderr io.Writer) int {
+func runProcess(ctx context.Context, cfg *config.Config, proc *processor.Processor, spin *spinner, args []string, stdout, stderr io.Writer, log *slog.Logger) int {
 	fs := flag.NewFlagSet("process", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var file, adjRaw string
@@ -240,12 +247,13 @@ func runProcess(ctx context.Context, cfg *config.Config, proc *processor.Process
 		return ExitUsage
 	}
 	if *dry {
-		return runDry(cfg, proc, file, attachments, stdout, stderr)
+		return runDry(cfg, proc, spin, file, attachments, stdout, stderr)
 	}
 	if file != "" {
 		path, err := proc.ResolveFile(file)
 		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			// Via slog: it reaches stderr and the SQLite logs table.
+			log.Error("archivo no encontrado", "archivo", file, "detalle", err.Error())
 			return ExitFailure
 		}
 		res := proc.ProcessWithOptions(ctx, path, processor.ProcessOptions{
@@ -256,15 +264,14 @@ func runProcess(ctx context.Context, cfg *config.Config, proc *processor.Process
 		return exitFor(res)
 	}
 	con := newConsole(stdout)
-	results := proc.ProcessAll(ctx)
-	for _, r := range results {
-		con.result(r)
-	}
+	spin.status("Buscando facturas pendientes")
+	results := proc.ProcessEach(ctx, func(r processor.Result) { spin.halt(); con.result(r) })
+	spin.halt()
 	con.summary(results)
 	return exitFor(results...)
 }
 
-func runDry(cfg *config.Config, proc *processor.Processor, file string, attachments []string, stdout, stderr io.Writer) int {
+func runDry(cfg *config.Config, proc *processor.Processor, spin *spinner, file string, attachments []string, stdout, stderr io.Writer) int {
 	var paths []string
 	if file != "" {
 		path, err := proc.ResolveFile(file)
@@ -274,7 +281,9 @@ func runDry(cfg *config.Config, proc *processor.Processor, file string, attachme
 		}
 		paths = []string{path}
 	} else {
+		spin.status("Buscando facturas pendientes")
 		found, err := fsx.ListXML(cfg.WatchDirectory)
+		spin.halt()
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return ExitFailure
@@ -284,7 +293,10 @@ func runDry(cfg *config.Config, proc *processor.Processor, file string, attachme
 	con := newConsole(stdout)
 	invalid := 0
 	for _, path := range paths {
-		if err := proc.ValidateWithAttachments(path, attachments); err != nil {
+		spin.show(filepath.Base(path), "Validando el contenido de la factura")
+		err := proc.ValidateWithAttachments(path, attachments)
+		spin.halt()
+		if err != nil {
 			con.dryRow(false, filepath.Base(path), err.Error())
 			invalid++
 			continue
@@ -298,7 +310,7 @@ func runDry(cfg *config.Config, proc *processor.Processor, file string, attachme
 	return ExitOK
 }
 
-func runList(cfg *config.Config, proc *processor.Processor, args []string, stdout, stderr io.Writer) int {
+func runList(cfg *config.Config, proc *processor.Processor, spin *spinner, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	names := fs.Bool("names", false, "solo nombres enviables, uno por línea")
@@ -309,7 +321,9 @@ func runList(cfg *config.Config, proc *processor.Processor, args []string, stdou
 		fmt.Fprintf(stderr, "ERROR: argumento inesperado %q\n", fs.Arg(0))
 		return ExitUsage
 	}
+	spin.status("Buscando y revisando las facturas pendientes")
 	candidates, err := proc.Candidates()
+	spin.halt()
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return ExitFailure
@@ -326,7 +340,7 @@ func runList(cfg *config.Config, proc *processor.Processor, args []string, stdou
 	return ExitOK
 }
 
-func runPDF(ctx context.Context, proc *processor.Processor, args []string, stdout, stderr io.Writer) int {
+func runPDF(ctx context.Context, proc *processor.Processor, spin *spinner, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("pdf", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	pending := fs.Bool("pending", false, "descargar los PDFs ausentes según el ledger")
@@ -345,7 +359,10 @@ func runPDF(ctx context.Context, proc *processor.Processor, args []string, stdou
 
 	con := newConsole(stdout)
 	work := make([]processor.PendingPDF, 0, 4)
-	for _, item := range proc.PendingPDFs() {
+	spin.status("Buscando PDFs pendientes")
+	ledgerPDFs := proc.PendingPDFs()
+	spin.halt()
+	for _, item := range ledgerPDFs {
 		if *id != "" {
 			if item.ID != *id {
 				continue
@@ -372,7 +389,9 @@ func runPDF(ctx context.Context, proc *processor.Processor, args []string, stdou
 			con.pdfLine(true, item.ID, item.Target, "ya estaba")
 			continue
 		}
+		spin.status("Descargando el PDF de " + item.ID)
 		path, err := proc.FetchPDF(ctx, item)
+		spin.halt()
 		if err != nil {
 			con.pdfLine(false, item.ID, item.Target, err.Error())
 			failures++
@@ -386,15 +405,24 @@ func runPDF(ctx context.Context, proc *processor.Processor, args []string, stdou
 	return ExitOK
 }
 
-func runWatcher(ctx context.Context, cfg *config.Config, proc *processor.Processor, stdout, stderr io.Writer, log *slog.Logger) int {
+func runWatcher(ctx context.Context, cfg *config.Config, proc *processor.Processor, spin *spinner, stdout, stderr io.Writer, log *slog.Logger) int {
 	w := watcher.New(proc, cfg.WatchDirectory, time.Second, log)
 	con := newConsole(stdout)
-	w.Report = con.result
+	// Between files the live line says the watcher is alive and waiting;
+	// Process replaces it with its own steps and halts it before the result.
+	const idle = "Esperando facturas nuevas (Ctrl+C para detener)"
+	w.Report = func(r processor.Result) {
+		con.result(r)
+		spin.status(idle)
+	}
 	log.Info("watcher iniciado",
 		"directorio", cfg.WatchDirectory,
 		"procesar_existentes", cfg.Execution.ProcessExistingOnStart,
 		"pdf", cfg.PDFOutputDirectory)
-	if err := w.Run(ctx, cfg.Execution.ProcessExistingOnStart); err != nil {
+	spin.status(idle)
+	err := w.Run(ctx, cfg.Execution.ProcessExistingOnStart)
+	spin.halt()
+	if err != nil {
 		fmt.Fprintf(stderr, "ERROR watcher: %v\n", err)
 		return ExitFailure
 	}
@@ -402,7 +430,7 @@ func runWatcher(ctx context.Context, cfg *config.Config, proc *processor.Process
 	return ExitOK
 }
 
-func runInteractive(ctx context.Context, cfg *config.Config, proc *processor.Processor, in io.Reader, stdout, stderr io.Writer, log *slog.Logger) int {
+func runInteractive(ctx context.Context, cfg *config.Config, proc *processor.Processor, spin *spinner, in io.Reader, stdout, stderr io.Writer, log *slog.Logger) int {
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 0, 4*1024), 1<<20)
 	paths, err := fsx.ListXML(cfg.WatchDirectory)
@@ -431,11 +459,10 @@ func runInteractive(ctx context.Context, cfg *config.Config, proc *processor.Pro
 		case line == "r":
 			// fallthrough to refresh
 		case line == "":
-			results := proc.ProcessAll(ctx)
 			con := newConsole(stdout)
-			for _, r := range results {
-				con.result(r)
-			}
+			spin.status("Buscando facturas pendientes")
+			results := proc.ProcessEach(ctx, func(r processor.Result) { spin.halt(); con.result(r) })
+			spin.halt()
 			con.summary(results)
 		default:
 			if n, err := strconv.Atoi(line); err == nil {
@@ -448,7 +475,8 @@ func runInteractive(ctx context.Context, cfg *config.Config, proc *processor.Pro
 			}
 			path, err := proc.ResolveFile(line)
 			if err != nil {
-				fmt.Fprintf(stdout, "ERROR: %v\n", err)
+				// Via slog: it reaches stderr and the SQLite logs table.
+				log.Error("archivo no encontrado", "archivo", line, "detalle", err.Error())
 				break
 			}
 			newConsole(stdout).result(proc.Process(ctx, path))
@@ -523,8 +551,8 @@ func runInstall(cfgPath string, args []string, stdout, stderr io.Writer) int {
 	} else {
 		fmt.Fprintf(stdout, "[OK] config.json existente: %s\n", absCfg)
 	}
-	fmt.Fprintf(stdout, "[OK] directorios listos: in=%s processed=%s error=%s pdf=%s logs=%s\n",
-		cfg.WatchDirectory, cfg.ProcessedDirectory, cfg.ErrorDirectory, cfg.PDFOutputDirectory, cfg.LogsDirectory)
+	fmt.Fprintf(stdout, "[OK] directorios listos: in=%s processed=%s error=%s pdf=%s logs=%s attachments=%s\n",
+		cfg.WatchDirectory, cfg.ProcessedDirectory, cfg.ErrorDirectory, cfg.PDFOutputDirectory, cfg.LogsDirectory, cfg.AttachmentsDirectory)
 	fmt.Fprintf(stdout, "[OK] ledger listo: %s\n", ledPath)
 	fmt.Fprintf(stdout, "[OK] base de datos SQLite lista: %s\n", cfg.DatabasePath)
 	if createdCfg {

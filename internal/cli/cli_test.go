@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,7 +13,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"novuai-einvoice/internal/config"
 	"novuai-einvoice/internal/processor"
+	"novuai-einvoice/internal/store"
 )
 
 func testConfig(t *testing.T) string {
@@ -249,6 +253,7 @@ func TestInstallCreatesConfigDirsLedgerAndDB(t *testing.T) {
 		filepath.Join(base, "error"),
 		filepath.Join(base, "pdf"),
 		filepath.Join(base, "logs"),
+		filepath.Join(base, "attachments"),
 		filepath.Join(base, "logs", "ledger.jsonl"),
 		filepath.Join(base, "logs", "einvoice.db"),
 	} {
@@ -286,7 +291,7 @@ func TestProcessShortFlagsAndAttachmentsDryRun(t *testing.T) {
 	cfgPath := testConfig(t)
 	base := filepath.Dir(cfgPath)
 	inDir := filepath.Join(base, "in")
-	adjDir := filepath.Join(base, "adjuntos")
+	adjDir := filepath.Join(base, "attachments")
 	_ = os.MkdirAll(inDir, 0o755)
 	_ = os.MkdirAll(adjDir, 0o755)
 	_ = os.WriteFile(filepath.Join(adjDir, "anexo1.pdf"), []byte("pdf1"), 0o644)
@@ -309,5 +314,44 @@ func TestProcessShortFlagsAndAttachmentsDryRun(t *testing.T) {
 	errb.Reset()
 	if code := Run([]string{"--config", cfgPath, "process", "-f", "f1.xml", "-d"}, &out, &errb); code != ExitUsage {
 		t.Fatalf("-d sin -a code=%d, se esperaba %d", code, ExitUsage)
+	}
+}
+
+func TestProcessMissingFileIsLogged(t *testing.T) {
+	cfgPath := testConfig(t)
+	var out, errb bytes.Buffer
+	if code := Run([]string{"--config", cfgPath, "process", "-f", "noexiste.xml"}, &out, &errb); code != ExitFailure {
+		t.Fatalf("code = %d, se esperaba %d", code, ExitFailure)
+	}
+	if !strings.Contains(errb.String(), "archivo no encontrado") || !strings.Contains(errb.String(), "noexiste.xml") {
+		t.Fatalf("stderr = %q", errb.String())
+	}
+
+	st, err := store.Open(filepath.Join(filepath.Dir(cfgPath), "logs", "einvoice.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var n int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM logs WHERE level = 'ERROR' AND message = 'archivo no encontrado' AND attrs_json LIKE '%noexiste.xml%'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("registros en logs = %d, err = %v", n, err)
+	}
+}
+
+func TestInteractiveMissingFileIsLogged(t *testing.T) {
+	cfg, err := config.Load(testConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, logs bytes.Buffer
+	log := slog.New(newColorHandler(&logs, slog.LevelInfo))
+	proc := processor.New(processor.Deps{Config: cfg, Log: log})
+
+	code := runInteractive(context.Background(), cfg, proc, nil, strings.NewReader("noexiste.xml\nq\n"), &out, &out, log)
+	if code != ExitOK {
+		t.Fatalf("code = %d", code)
+	}
+	if !strings.Contains(logs.String(), "ERROR archivo no encontrado archivo=noexiste.xml") {
+		t.Fatalf("log = %q", logs.String())
 	}
 }

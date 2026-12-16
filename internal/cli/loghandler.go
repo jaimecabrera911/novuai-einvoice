@@ -37,6 +37,10 @@ func (h *colorHandler) Enabled(_ context.Context, l slog.Level) bool {
 
 func (h *colorHandler) Handle(_ context.Context, r slog.Record) error {
 	var b strings.Builder
+	if h.st.enabled {
+		// A progress spinner may own the current row: start on a clean line.
+		b.WriteString(clearLine)
+	}
 	b.WriteString(h.st.dim(r.Time.Format("15:04:05")))
 	b.WriteByte(' ')
 	b.WriteString(h.st.paint(levelColor(r.Level), fmt.Sprintf("%-5s", r.Level.String())))
